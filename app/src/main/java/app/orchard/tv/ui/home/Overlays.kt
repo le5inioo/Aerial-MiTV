@@ -68,6 +68,7 @@ import app.orchard.tv.apps.SourceDevice
 import app.orchard.tv.apps.SourceLooks
 import app.orchard.tv.apps.Folder
 import app.orchard.tv.ui.components.Pressable
+import app.orchard.tv.ui.components.isSelect
 import app.orchard.tv.ui.components.consumeTaps
 import app.orchard.tv.ui.components.dismissOnTap
 import app.orchard.tv.ui.components.liquidGlass
@@ -456,6 +457,58 @@ fun NoticeBanner(text: String?, modifier: Modifier = Modifier, glyph: Glyph = Gl
         ) {
             GlyphIcon(glyph, Palette.Label, 16.dp)
             BasicText(shown, style = Type.Callout.copy(color = Palette.Label), maxLines = 2, overflow = TextOverflow.Ellipsis)
+        }
+    }
+}
+
+/**
+ * A one-time, acknowledged tip over the media-library wallpaper or screensaver. Focus starts on
+ * "Got it"; non-select keys are consumed so focus cannot wander behind the tip. Callers gate it
+ * with Wallpapers.*SwapHintNeeded() and persist the acknowledgement on dismiss (the owner,
+ * 2026-12-23).
+ */
+@Composable
+fun SwapHint(text: String, onAck: () -> Unit) {
+    val first = remember { FocusRequester() }
+    LaunchedEffect(Unit) {
+        withFrameNanos { }
+        runCatching { first.requestFocus() }
+    }
+    Box(
+        Modifier
+            .fillMaxSize()
+            .dismissOnTap(onAck)
+            .background(Color.Black.copy(alpha = 0.28f)),
+        contentAlignment = Alignment.Center,
+    ) {
+        Column(
+            Modifier
+                .widthIn(max = 560.dp)
+                .consumeTaps()
+                .liquidGlass(24.dp)
+                .padding(horizontal = 32.dp, vertical = 26.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+        ) {
+            BasicText(text, style = Type.Title.copy(color = Palette.Label))
+            Spacer(Modifier.height(22.dp))
+            Pressable(
+                onClick = onAck,
+                focusRequester = first,
+                focusedScale = 1.05f,
+                onKey = { e -> !e.isSelect() },
+            ) { state ->
+                Box(
+                    Modifier
+                        .clip(RoundedCornerShape(14.dp))
+                        .background(if (state.focused) Palette.Focus else Palette.Glass)
+                        .padding(horizontal = 28.dp, vertical = 10.dp),
+                ) {
+                    BasicText(
+                        stringResource(R.string.emby_swap_hint_ok),
+                        style = Type.Callout.copy(color = if (state.focused) Color.Black else Palette.Label),
+                    )
+                }
+            }
         }
     }
 }

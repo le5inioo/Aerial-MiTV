@@ -79,6 +79,16 @@ object Updates {
     /** This build's version, e.g. "1.17" (the guard build's "-guard" left off). */
     val current: String = BuildConfig.VERSION_NAME.substringBefore('-')
 
+    /** The newest upstream version this build has synced; bump it whenever upstream is merged. */
+    const val SYNCED_UPSTREAM = "2.36"
+
+    /**
+     * Version shown on the TV, e.g. "v2.35(294)": the synced upstream version and our WebXXX build
+     * number from versionName. [current] stays the plain version for release/update checks.
+     */
+    val display: String get() =
+        "v$SYNCED_UPSTREAM(${BuildConfig.VERSION_NAME.substringAfter("web", "?").substringBefore('-')})"
+
     /** The newer release's version, or null when this is the latest (or nothing is known yet). */
     var available by mutableStateOf<String?>(null); private set
 
@@ -303,6 +313,10 @@ object Updates {
         val id = commitSession(app, file, dm, Intent(app, UpdateResult::class.java).putExtra(EXTRA_WITH_DM, dm != null))
         Log.i(TAG, "install session $id committed for ${file.length()} bytes, dex metadata ${dm?.size ?: "none"}")
         DiagLog.i("update: session $id, dex metadata ${dm?.size ?: "none"}")
+        // The commit is made on a worker, so the system's answer can reach the main thread first.
+        // Giving up on that session then opened the installer a second time on a URI already gone
+        // with the replaced process ("problem parsing the package", issue #2095).
+        if (answeredEarly.remove(id)) return true
         // Hisense VIDAA_TV / MT9655 (Android 14, #1162) also accepts sessions without answering.
         // Silent updates need time to install and compile, not the short confirmation deadline.
         val timeout = if (mayInstallSilently(app)) SILENT_INSTALL_TIMEOUT_MS else ANSWER_TIMEOUT_MS
@@ -411,6 +425,8 @@ object Updates {
     private val main by lazy { Handler(Looper.getMainLooper()) }
     /** Sessions given up on: their answers, should they still come, are ignored. */
     private val abandoned = mutableSetOf<Int>()
+    /** Sessions answered before the commit returned on the worker (issue #2095). */
+    private val answeredEarly = mutableSetOf<Int>()
 
     /** From the commit to the system's answer; it comes within a second on the TVs at hand. */
     private const val ANSWER_TIMEOUT_MS = 8_000L
@@ -485,6 +501,7 @@ object Updates {
             Log.i(TAG, "session $id answered ($status) after it was given up")
             return
         }
+        if (awaiting?.id != id) answeredEarly += id
         stopAwaiting(id)
         when (status) {
             PackageInstaller.STATUS_PENDING_USER_ACTION -> {

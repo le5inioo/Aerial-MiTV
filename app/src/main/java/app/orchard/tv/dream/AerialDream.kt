@@ -105,6 +105,8 @@ class AerialDream : DreamService(), LifecycleOwner, SavedStateRegistryOwner {
             if (event.action == KeyEvent.ACTION_DOWN) DiagLog.i("dream: Back from no device (${event.deviceId}) ${SystemClock.uptimeMillis() - startedAt} ms in; not ending it")
             return true
         }
+        // A one-time tip over the media-library screensaver owns every key until acknowledged.
+        if (skips.onHintKey(event)) return true
         // Enter on the Emby saver plays the film (the dream steps aside for the player) or bans it.
         when (skips.onKey(event, this)) {
             SaverKey.PLAYED -> { finish(); return true }

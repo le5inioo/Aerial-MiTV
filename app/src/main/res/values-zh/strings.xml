@@ -77,6 +77,7 @@
     <string name="wp_title">个性化</string>
     <string name="wp_wallpaper">壁纸</string>
     <string name="wp_weather">天气</string>
+    <string name="wp_weather_current">当前位置</string>
     <string name="wp_weather_none">还没有天气数据，联网后会自动获取。</string>
     <string name="wp_weather_guessed">按网络自动定位。不对的话，用手机扫右边的二维码设置城市。</string>
     <string name="wp_weather_chosen">城市在手机上设置，扫右边的二维码可以更改。</string>
@@ -92,7 +93,7 @@
     <string name="wp_per_app_row">第 %1$d 号 · %2$s</string>
     <string name="wp_per_app_inherit">跟随 App</string>
     <string name="wp_per_app_change">选择</string>
-    <string name="wp_per_app_title">第 %1$d 号磁贴的壁纸</string>
+    <string name="wp_per_app_title">第%1$d号磁贴 · %2$s</string>
     <string name="wp_per_app_pick_hint">按返回键关闭；手机上上传的图片也会出现在这里。</string>
     <string name="wp_live">动态航拍。在主屏幕第一排（双排时前两排）一直播放，再往下进入其余 App 时停在当前画面并留作壁纸，下次从这一帧接着播。</string>
     <string name="wp_photos_rotate">我的照片 · 轮换</string>
@@ -104,16 +105,16 @@
     <string name="wp_photo_note">你的照片。用手机扫右边的二维码可以继续添加。</string>
     <string name="wp_auto_note">取所选 App 图片里的颜色做背景。</string>
     <string name="wp_webhost_note">每次触发桌面刷新时，从图床获取新图作为壁纸，图床地址可在网页端设置。</string>
-    <string name="wp_emby_note">每次触发桌面刷新时，从当前 Emby 媒体库随机取一张影片剧照作为壁纸，服务器和账号可在网页端添加。</string>
-    <string name="wp_screensaver">屏幕保护程序</string>
+    <string name="wp_emby_note">每次触发桌面刷新时，从当前影视墙随机取一张影片剧照作为壁纸，服务器和账号可在网页端添加。</string>
+    <string name="wp_screensaver">屏幕保护</string>
     <string name="ss_follow_hint">还没选过，跟随壁纸：航拍壁纸配航拍，其他壁纸配照片，并从这张壁纸开始。选一个就固定下来。</string>
     <string name="ss_aerial">航拍</string>
     <string name="ss_photos">照片</string>
     <string name="ss_flipclock">翻页时钟</string>
     <string name="ss_flipclock_hint">翻页卡片显示 24 小时制的时、分、秒</string>
     <string name="ss_webhost">图床</string>
-    <string name="ss_emby">Emby</string>
-    <string name="ss_emby_hint">每 30 秒从 Emby 换一部影片；按右键换下一部，按确认键播放，长按确认键加入黑名单。</string>
+    <string name="ss_emby">影视墙</string>
+    <string name="ss_emby_hint">定时从影视墙换一部影片；按右键换下一部，长按右键换图；按确认键播放，长按确认键加入黑名单。</string>
     <string name="wh_pick">图床</string>
     <string name="wh_all_agg">全部聚合</string>
     <string name="wh_host_name">图床%1$s</string>
@@ -125,13 +126,14 @@
     <string name="wh_delete">删除</string>
     <string name="wh_name_ph">名称</string>
     <string name="wh_url_ph">http://192.168.2.7:5678/</string>
-    <string name="ss_webhost_hint">每 20 秒从个人图床取一张新图；按左右键立即换一张。</string>
+    <string name="ss_webhost_hint">定时从个人图床取一张新图；按左右键立即换一张。</string>
     <string name="ss_seconds">显示秒数</string>
     <string name="ss_seconds_hint">关掉只显示时和分。</string>
     <string name="wp_phone_title">用手机或电脑设置</string>
     <string name="wp_phone_body">扫码，或在电脑浏览器打开下面的地址，可以发照片和视频、更换 App 图标、设置天气城市。需要和电视连接同一网络。</string>
     <string name="wp_phone_offline">电视联网后即可用手机或电脑设置。</string>
     <string name="ss_start">预览</string>
+    <string name="ss_preview_hint">长按确认键预览此屏保效果</string>
     <string name="ss_delay">开始时间</string>
     <string name="ss_minutes">%d 分钟</string>
     <string name="ss_never">从不</string>
@@ -158,6 +160,7 @@
     <string name="st_home_layout">主屏幕</string>
     <string name="st_layout">布局</string>
     <string name="st_clock">时钟</string>
+    <string name="st_parental_controls">家长控制</string>
     <string name="st_clock_left">左上</string>
     <string name="st_clock_right">右上</string>
     <string name="st_clock_hint">时钟、日期和天气显示的位置。</string>
@@ -180,9 +183,10 @@
     <string name="st_home_one_row">单排</string>
     <string name="st_home_layout_hint">单排：只显示第一排，放在屏幕下方，露出更多壁纸，比如家庭合照。双排：下面露出第二排。按下键看其余 App。</string>
     <string name="st_plate">第一排底板</string>
-    <string name="st_plate_hint">第一排下面垫一块磨砂玻璃，像 Apple TV 一样；或者让 App 直接放在壁纸上。</string>
+    <string name="st_plate_hint">第一排下面的玻璃：磨砂、只留一圈通透白边的通透玻璃，或者直接放在壁纸上。</string>
     <string name="st_plate_glass">玻璃</string>
     <string name="st_plate_none">不显示</string>
+    <string name="plate_liquid">通透</string>
     <string name="st_sounds">按键声音</string>
     <string name="st_sounds_hint">移动焦点、确认、返回时发出声音，像 Apple TV 一样。</string>
     <string name="st_sounds_tv_hint">用电视系统自带的按键音，和电视菜单里一样。电视设置里关了按键音时不会响，这时请选「Aerial」。</string>
@@ -197,17 +201,20 @@
     <string name="home_locked_notice">主屏幕已锁定。要整理 App，在个性化里关闭「锁定主屏幕」。</string>
     <string name="st_hidden_none">没有</string>
     <string name="st_hidden_count">%d 个</string>
-    <string name="st_focus_high">高对比度</string>
+    <string name="st_focus_high">有框玻璃</string>
+    <string name="st_focus_clear">无框玻璃</string>
     <string name="st_focus_standard">标准</string>
-    <string name="st_focus_high_hint">选中的 App 外面加一圈白色描边，离得远也看得清。</string>
+    <string name="st_focus_high_hint">带细亮边的玻璃随焦点滑向选中的应用，切换时有一道流光扫过。</string>
+    <string name="st_focus_clear_hint">选中的 App 放大浮起，一层柔和的玻璃高光随焦点滑过。</string>
     <string name="st_focus_standard_hint">与 Apple TV 默认一致：选中的 App 只放大浮起。</string>
-    <string name="st_effects">效果</string>
+    <string name="st_effects">面板效果</string>
     <string name="st_effects_auto">自动</string>
-    <string name="st_effects_full">完整</string>
-    <string name="st_effects_lite">流畅</string>
-    <string name="st_effects_hint">流畅：面板用纯色，选中的 App 不加高光和视差，屏幕保持 60Hz，给会卡顿的电视用。</string>
-    <string name="st_effects_auto_lite_hint">这台电视内存较小或系统较旧，「自动」用的是流畅。</string>
-    <string name="st_tv_system">电视（系统）</string>
+    <string name="st_effects_full">磨砂</string>
+    <string name="st_effects_clear">通透</string>
+    <string name="st_effects_lite">纯色</string>
+    <string name="st_effects_hint">磨砂：面板为磨砂玻璃；通透：面板清晰透出壁纸并带细白边；纯色：面板用纯色，选中的 App 不加高光和视差，屏幕保持 60Hz，给会卡顿的电视用。</string>
+    <string name="st_effects_auto_lite_hint">这台电视内存较小或系统较旧，「自动」用的是纯色。</string>
+    <string name="st_tv_system">桌面增强</string>
     <string name="st_guard">桌面守护</string>
     <string name="st_guard_hint">系统把 Home 交给原厂桌面时，立刻把 Aerial 接回来。已经用 Aerial 当默认桌面时一般用不到。</string>
     <string name="st_keep_adb">ADB 常开</string>
@@ -315,7 +322,7 @@
     <string name="ss_show_caption">地点</string>
     <string name="ss_show_caption_hint">航拍屏保左下角的地名，照片屏保上的图片标题。</string>
     <string name="ss_emby_info">影片信息</string>
-    <string name="ss_emby_info_hint">Emby 屏保左下角的片名、标签和简介。</string>
+    <string name="ss_emby_info_hint">影视墙屏保左下角的片名、标签和简介。</string>
 
     <!-- Kids and Elders mode (settings/Restricted) -->
     <string name="kids_title">儿童与长辈模式</string>
@@ -404,6 +411,7 @@
     <string name="wp_emby_dynamic">自动播放预告片</string>
     <string name="wp_emby_dynamic_hint">打开后壁纸页面 20 秒没有操作就静音播放当前影片的预告片；没有预告片则保持壁纸静止。</string>
     <string name="emby_play">播放</string>
+    <string name="emby_trailer">预告</string>
     <string name="emby_play_unavailable">未找到 Emby 播放器</string>
     <string name="emby_banned">已加入黑名单</string>
     <string name="emby_ban_failed">加入失败</string>
@@ -413,4 +421,14 @@
     <string name="wp_emby_runtime">时长</string>
     <string name="wp_emby_genre">类型</string>
     <string name="wp_emby_minutes">分钟</string>
+    <string name="emby_swap_hint_dot">不喜欢这张图？长按确认键换一张</string>
+    <string name="emby_swap_hint_saver">不喜欢这张图？长按右键换一张</string>
+    <string name="emby_swap_hint_ok">知道了</string>
+    <string name="wp_emby_sources">数据来源</string>
+    <string name="wp_emby_sources_hint">选择影片来源，可单选或多选，全部取消后暂停自动换图。</string>
+    <string name="wp_emby_source_tmdb">TMDB热门</string>
+    <string name="wp_emby_refresh">刷新频率</string>
+    <string name="wp_emby_refresh_hint">每隔多久换一部影片。</string>
+    <string name="wp_emby_seconds">%1$d秒</string>
+    <string name="wh_refresh_hint">每隔多久从图床取一张新图。</string>
 </resources>

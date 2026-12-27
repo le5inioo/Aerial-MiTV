@@ -115,6 +115,7 @@ import app.orchard.tv.ui.theme.Glyph
 import app.orchard.tv.ui.theme.GlyphIcon
 import app.orchard.tv.ui.theme.Motion
 import app.orchard.tv.ui.theme.Palette
+import app.orchard.tv.ui.theme.panelText
 import app.orchard.tv.ui.theme.Type
 import app.orchard.tv.update.ReleaseNotes
 import app.orchard.tv.update.SelfCompile
@@ -171,7 +172,7 @@ fun ControlCenter(
         // against about 26 ms on the second opening (Xiaomi MiTV-MFTR0, release build). Drawn once
         // at 1% while Home is idle, without focus, the first opening is like the second.
         if (warm && !visible) {
-            Column(Modifier.graphicsLayer { alpha = 0.01f }.width(300.dp).liquidGlass(24.dp).padding(16.dp)) {
+            Column(Modifier.graphicsLayer { alpha = 0.01f }.width(300.dp).liquidGlass(24.dp, seeThroughClear = true).padding(16.dp)) {
                 MainPage(vm, now, takeFocus = false, poll = false, onOpen = onOpen)
             }
         }
@@ -185,7 +186,7 @@ fun ControlCenter(
                 Modifier
                     .width(300.dp)
                     .consumeTaps()
-                    .liquidGlass(24.dp, seeThroughFilm = onShelf),
+                    .liquidGlass(24.dp, seeThroughFilm = onShelf, seeThroughClear = true),
             ) {
                 AnimatedContent(
                     targetState = page,
@@ -240,10 +241,10 @@ private fun KidsPage(vm: HomeViewModel, now: LocalDateTime, takeFocus: Boolean) 
     }
     Column {
         BasicText(timeText(now), style = Type.SmallClock.copy(fontSize = Type.LargeTitle.fontSize * 1.05f))
-        BasicText(dateText(now), style = Type.Callout)
+        BasicText(dateText(now), style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)))
         kidsTimeLine()?.let {
             Spacer(Modifier.height(6.dp))
-            BasicText(it, style = Type.Callout.copy(color = Palette.SecondaryLabel))
+            BasicText(it, style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)))
         }
         Spacer(Modifier.height(12.dp))
         // A box or stick has neither a panel nor, with its volume fixed, a sound level of its own (#1307).
@@ -305,13 +306,13 @@ private fun MainPage(
         Row(verticalAlignment = Alignment.Bottom) {
             Column(Modifier.weight(1f)) {
                 BasicText(timeText(now), style = Type.SmallClock.copy(fontSize = Type.LargeTitle.fontSize * 1.05f))
-                BasicText(dateText(now), style = Type.Callout)
+                BasicText(dateText(now), style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)))
             }
             val net = vm.network
             Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 GlyphIcon(
                     when (net.kind) { NetKind.Wifi -> Glyph.Wifi; NetKind.Ethernet -> Glyph.Ethernet; NetKind.Offline -> Glyph.Offline },
-                    Palette.SecondaryLabel, 14.dp, level = net.level,
+                    panelText(Palette.SecondaryLabel), 14.dp, level = net.level,
                 )
                 BasicText(
                     when (net.kind) {
@@ -319,10 +320,10 @@ private fun MainPage(
                         NetKind.Ethernet -> stringResource(R.string.net_ethernet)
                         NetKind.Offline -> stringResource(R.string.net_offline)
                     },
-                    style = Type.Caption, maxLines = 1, overflow = TextOverflow.Ellipsis,
+                    style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)), maxLines = 1, overflow = TextOverflow.Ellipsis,
                     modifier = Modifier.widthIn(max = 110.dp),
                 )
-                if (net.vpn) VpnBadge(Palette.SecondaryLabel, fontSize = 9.sp)
+                if (net.vpn) VpnBadge(panelText(Palette.SecondaryLabel), fontSize = 9.sp)
             }
         }
 
@@ -421,8 +422,8 @@ private fun MainPage(
         Row(verticalAlignment = Alignment.CenterVertically, modifier = Modifier.padding(start = 14.dp)) {
             Box(Modifier.size(7.dp).clip(CircleShape).background(dot))
             Spacer(Modifier.width(8.dp))
-            BasicText(text, style = Type.Caption, modifier = Modifier.weight(1f))
-            BasicText("Aerial ${Updates.current}", style = Type.Caption.copy(color = Palette.TertiaryLabel), modifier = Modifier.padding(end = 14.dp))
+            BasicText(text, style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.weight(1f))
+            BasicText(Updates.display, style = Type.Caption.copy(color = panelText(Palette.TertiaryLabel)), modifier = Modifier.padding(end = 14.dp))
         }
     }
 }
@@ -487,7 +488,7 @@ private fun UpdatePage(vm: HomeViewModel, takeFocus: Boolean) {
                 )
                 else -> stringResource(R.string.cc_update_current, Updates.current)
             }
-            BasicText(status, style = Type.Caption)
+            BasicText(status, style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)))
         }
         // Read when the page opens too: the check that found the version may have missed them.
         LaunchedEffect(Unit) { if (Updates.notes.isEmpty()) Updates.loadNotes() }
@@ -505,7 +506,7 @@ private fun UpdatePage(vm: HomeViewModel, takeFocus: Boolean) {
                 Column(Modifier.weight(1f)) {
                     BasicText(stringResource(if (canInstall) R.string.cc_update_scan_else else R.string.cc_update_scan), style = Type.Body)
                     Spacer(Modifier.height(6.dp))
-                    BasicText(stringResource(R.string.cc_update_keeps), style = Type.Caption)
+                    BasicText(stringResource(R.string.cc_update_keeps), style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)))
                 }
             }
         }
@@ -556,7 +557,7 @@ private fun UpdateNotes(notes: List<ReleaseNotes>) {
                     val thumb = (track * size.height / (size.height + scroll.maxValue)).coerceAtLeast(12.dp.toPx())
                     val top = 8.dp.toPx() + (track - thumb) * scroll.value / scroll.maxValue
                     drawRoundRect(
-                        if (focused) Palette.SecondaryLabel else Palette.TertiaryLabel,
+                        if (focused) panelText(Palette.SecondaryLabel) else panelText(Palette.TertiaryLabel),
                         topLeft = Offset(size.width - 6.dp.toPx(), top),
                         size = Size(2.5.dp.toPx(), thumb),
                         cornerRadius = CornerRadius(1.25.dp.toPx()),
@@ -570,8 +571,8 @@ private fun UpdateNotes(notes: List<ReleaseNotes>) {
                 BasicText(stringResource(R.string.cc_update_notes, release.version), style = Type.Callout.copy(color = Palette.Label))
                 release.changes.forEach { line ->
                     Row(Modifier.padding(top = 4.dp)) {
-                        BasicText("•", style = Type.Caption, modifier = Modifier.width(10.dp))
-                        BasicText(line, style = Type.Caption, modifier = Modifier.weight(1f))
+                        BasicText("•", style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.width(10.dp))
+                        BasicText(line, style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.weight(1f))
                     }
                 }
             }
@@ -605,7 +606,7 @@ private fun SetupPage(vm: HomeViewModel, takeFocus: Boolean, onOpen: (android.co
     }
     Column {
         MenuRow(Glyph.ChevronLeft, stringResource(R.string.cc_setup_title), focusRequester = first, onClick = { vm.overlay = Overlay.ControlCenter(CcPage.Main) })
-        BasicText(stringResource(R.string.cc_setup_body), style = Type.Caption, modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
+        BasicText(stringResource(R.string.cc_setup_body), style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.padding(horizontal = 14.dp, vertical = 6.dp))
         guard?.let { MenuRow(Glyph.Shield, stringResource(R.string.cc_setup_guard), onClick = { vm.whenUnlocked { onOpen(it) } }, trailing = stringResource(R.string.cc_setup_guard_where) + " ›") }
         home?.let { MenuRow(Glyph.Check, stringResource(R.string.cc_setup_home), onClick = { vm.whenUnlocked { onOpen(it) } }, trailing = "›") }
         revival?.let { MenuRow(Glyph.Moon, stringResource(R.string.cc_setup_revival), onClick = { vm.whenUnlocked { onOpen(it) } }, trailing = stringResource(R.string.cc_setup_revival_where) + " ›") }
@@ -617,7 +618,7 @@ private fun SetupPage(vm: HomeViewModel, takeFocus: Boolean, onOpen: (android.co
             Column(Modifier.weight(1f)) {
                 BasicText(stringResource(R.string.cc_setup_scan), style = Type.Body)
                 Spacer(Modifier.height(6.dp))
-                BasicText(stringResource(R.string.cc_setup_scan_hint), style = Type.Caption)
+                BasicText(stringResource(R.string.cc_setup_scan_hint), style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)))
             }
         }
     }
@@ -641,7 +642,7 @@ private fun RoundButton(
             Spacer(Modifier.height(6.dp))
             BasicText(
                 label, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = Type.Caption.copy(color = if (state.focused) Palette.Label else Palette.SecondaryLabel, textAlign = TextAlign.Center),
+                style = Type.Caption.copy(color = if (state.focused) Palette.Label else panelText(Palette.SecondaryLabel), textAlign = TextAlign.Center),
             )
         }
     }
@@ -819,7 +820,7 @@ private fun InputsPage(vm: HomeViewModel, takeFocus: Boolean, onOpen: (android.c
         Spacer(Modifier.height(8.dp))
         val shown = vm.shownSources
         if (shown.isEmpty()) {
-            BasicText(stringResource(R.string.cc_no_inputs), style = Type.Callout, modifier = Modifier.padding(14.dp))
+            BasicText(stringResource(R.string.cc_no_inputs), style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.padding(14.dp))
         }
         val connected = stringResource(R.string.input_connected)
         shown.forEachIndexed { i, source ->
@@ -871,7 +872,7 @@ private fun InputSettingsPage(vm: HomeViewModel, takeFocus: Boolean) {
         val shown = vm.shownSources
         // Which inputs the list has: firmwares list ports the TV does not have (issue #279).
         Spacer(Modifier.height(10.dp))
-        BasicText(stringResource(R.string.cc_inputs_list), style = Type.Callout, modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
+        BasicText(stringResource(R.string.cc_inputs_list), style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
         vm.sources.forEachIndexed { i, source ->
             val listed = source.id !in AerialSettings.hiddenSources
             ChoiceRow(
@@ -883,12 +884,12 @@ private fun InputSettingsPage(vm: HomeViewModel, takeFocus: Boolean) {
         }
         BasicText(
             stringResource(R.string.cc_inputs_list_hint),
-            style = Type.Caption,
+            style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp),
         )
 
         Spacer(Modifier.height(18.dp))
-        BasicText(stringResource(R.string.cc_inputs_pin), style = Type.Callout, modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
+        BasicText(stringResource(R.string.cc_inputs_pin), style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
         shown.forEach { source ->
             val pinned = source.id in AerialSettings.pinnedSources
             ChoiceRow(
@@ -900,12 +901,12 @@ private fun InputSettingsPage(vm: HomeViewModel, takeFocus: Boolean) {
         }
         BasicText(
             stringResource(R.string.cc_inputs_pin_hint),
-            style = Type.Caption,
+            style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp),
         )
 
         Spacer(Modifier.height(18.dp))
-        BasicText(stringResource(R.string.cc_inputs_boot), style = Type.Callout, modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
+        BasicText(stringResource(R.string.cc_inputs_boot), style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
         ChoiceRow(
             text = stringResource(R.string.cc_inputs_boot_none),
             selected = !AerialSettings.hasBootTarget,
@@ -931,18 +932,18 @@ private fun InputSettingsPage(vm: HomeViewModel, takeFocus: Boolean) {
         }
         BasicText(
             stringResource(R.string.cc_inputs_boot_hint),
-            style = Type.Caption,
+            style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp),
         )
 
         // A device switching itself on over HDMI-CEC takes the TV (issue #1020); off unless chosen.
         Spacer(Modifier.height(18.dp))
-        BasicText(stringResource(R.string.cc_inputs_cec), style = Type.Callout, modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
+        BasicText(stringResource(R.string.cc_inputs_cec), style = Type.Callout.copy(color = panelText(Palette.SecondaryLabel)), modifier = Modifier.padding(start = 14.dp, bottom = 6.dp))
         ChoiceRow(stringResource(R.string.st_on), AerialSettings.cecSwitch, null) { AerialSettings.chooseCecSwitch(true) }
         ChoiceRow(stringResource(R.string.st_off), !AerialSettings.cecSwitch, null) { AerialSettings.chooseCecSwitch(false) }
         BasicText(
             stringResource(R.string.cc_inputs_cec_hint),
-            style = Type.Caption,
+            style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)),
             modifier = Modifier.padding(start = 14.dp, end = 14.dp, top = 8.dp),
         )
     }

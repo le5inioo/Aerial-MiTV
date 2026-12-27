@@ -33,6 +33,8 @@ import androidx.compose.foundation.layout.requiredSize
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -62,6 +64,8 @@ import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.drawscope.DrawScope
+import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
+import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.drawscope.clipPath
 import androidx.compose.ui.graphics.drawscope.scale
 import androidx.compose.ui.graphics.drawscope.translate
@@ -73,6 +77,7 @@ import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.boundsInWindow
 import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalFocusManager
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -86,7 +91,7 @@ import app.orchard.tv.apps.TileArt
 import kotlinx.coroutines.async
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.snapshots.Snapshot
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
 import app.orchard.tv.settings.AerialSettings
@@ -112,8 +117,8 @@ import kotlin.math.cos
 import kotlin.math.roundToInt
 
 // D-pad remotes give no tilt to follow, so the lift itself has to read from across the room.
-private const val FOCUSED_SCALE = 1.15f
-private const val PRESSED_SCALE = 1.05f
+internal const val FOCUSED_SCALE = 10f / 9f
+private const val PRESSED_SCALE = 28f / 27f
 
 /**
  * A tile's rest bounds grown about their middle to its size when focused: where the launch
@@ -127,14 +132,12 @@ fun Rect.asFocusedTile(): Rect {
 
 /** Half a sine wave, so a back-and-forth eases through each turn. */
 private val SineEasing = Easing { t -> (1f - cos(PI * t).toFloat()) / 2f }
-private val Corner = 12.dp
+internal val TileCorner = 12.dp
 private const val RIM_AT_REST = 0.07f
 
-// High-contrast focus frame: a white ring this far outside the tile, as tvOS draws it.
-private val RingGap = 5.dp
+// Focus frame (High Contrast slot, now a borderless glass lens): clear padding around the tile.
 private val ShadowBlur = 14.dp
 private val ShadowDrop = 12.dp
-private val RingWidth = 3.dp
 
 /**
  * One app on the home screen, drawn the tvOS way: it lifts toward you when focused, a soft light
@@ -153,21 +156,26 @@ fun AppTile(
     /** Extra opacity applied inside each drawing layer, without a layer around the whole tile. */
     opacity: () -> Float = { 1f },
     onFocused: () -> Unit,
+    /** Focus left this tile (for another tile, the pill, the dots): the sliding lens must leave it. */
+    onFocusLost: () -> Unit = {},
     onClick: (Rect?) -> Unit,
     onLongPress: (Rect?) -> Unit,
     modifier: Modifier = Modifier,
     /** Last tile of its row: Right stops here instead of finding the status pill above (#211). */
     rowEnd: Boolean = false,
     /** Down from the last row of the shelf goes to the film dots, not straight into the grid. */
-    downFocusRequester: FocusRequester? = null,
+    upFocusRequester: FocusRequester? = null,
     /** False on the glass plate: the top row shows no names there, as on tvOS 26. */
     showName: Boolean = true,
     /** The name sits on the glass plate, which ends just under it: it does not step down past the focus frame. */
     nameOnPlate: Boolean = false,
+    /** First row: keep the shadow and frame layers attached, only their alpha changes while focus moves. */
+    keepLayers: Boolean = false,
 ) {
     val reduced = LocalReducedMotion.current
     val scope = rememberCoroutineScope()
     val focusManager = LocalFocusManager.current
+    val localDensity = LocalDensity.current
 
     var focused by remember { mutableStateOf(false) }
     // Once per tile: a focused one drawn from its artwork before its face was made (issue #654).
@@ -195,17 +203,20 @@ fun AppTile(
         // Press answers immediately; focus settles on a spring so rapid D-pad presses retarget
         // smoothly. Critically damped, as Android TV's focus zoom (Leanback, Compose for TV) is: an
         // overshoot reads as a wobble on a lit tile and makes the white frame shimmer.
-        animationSpec = if (pressed) tween(110, easing = Motion.EaseOut) else spring(dampingRatio = 1f, stiffness = 520f),
+        animationSpec = if (pressed) tween(110, easing = Motion.EaseOut) else spring(dampingRatio = 1f, stiffness = 720f),
         label = "tile-scale",
     )
     val liftState = animateFloatAsState(
         targetValue = if (focused || moving) 1f else 0f,
-        animationSpec = spring(dampingRatio = 1f, stiffness = 380f),
+        animationSpec = spring(dampingRatio = 1f, stiffness = 760f),
         label = "tile-lift",
     )
     val lift by liftState
+    // Borderless glass is now one sliding lens above the whole grid (SlideFocusLens); a tile keeps
+    // its own frame only while it is being moved, when that lens is out of the picture.
+    val localFrame = AerialSettings.focusStyle == FocusStyle.HighContrast && moving
     val ringState = animateFloatAsState(
-        targetValue = if (AerialSettings.focusStyle == FocusStyle.HighContrast) 1f else 0f,
+        targetValue = if (localFrame) 1f else 0f,
         animationSpec = tween(200, easing = Motion.EaseOut),
         label = "tile-ring",
     )
@@ -214,7 +225,7 @@ fun AppTile(
     // never shows two frames at once. It grows out from the tile's edge to its place.
     val ringInState = animateFloatAsState(
         targetValue = if (focused || moving) 1f else 0f,
-        animationSpec = if (focused || moving) spring(dampingRatio = 1f, stiffness = 700f) else spring(dampingRatio = 1f, stiffness = 2400f),
+        animationSpec = if (focused || moving) spring(dampingRatio = 1f, stiffness = 1080f) else spring(dampingRatio = 1f, stiffness = 3050f),
         label = "tile-ring-in",
     )
     val ringIn by ringInState
@@ -223,6 +234,25 @@ fun AppTile(
     // the springs recomposed the whole tile and threw away its drawing cache.
     val showShadow by remember { derivedStateOf { liftState.value > 0.01f } }
     val showFrame by remember { derivedStateOf { ringState.value > 0.01f && ringInState.value > 0.01f } }
+    // The top row's shadow and focus frame stay attached, so a move only changes alpha instead of
+    // inserting or removing children on the spring's first frame (which showed as a hitch).
+    val keepDockLayers = keepLayers && !reduced && !AerialSettings.lite
+    val keepShadow = remember(keepDockLayers) { keepDockLayers && DiagLayers.shows("shadow") }
+
+    // Make the focused-size face ahead of the zoom's midpoint, off the main thread.
+    LaunchedEffect(focused) {
+        if (!focused) return@LaunchedEffect
+        val wPx = with(localDensity) { width.toPx() }
+        val hPx = with(localDensity) { height.toPx() }
+        val w = wPx.roundToInt()
+        val h = hPx.roundToInt()
+        val fw = focusedPx(wPx)
+        val fh = focusedPx(hPx)
+        val k = fw.toFloat() / w
+        val radius = with(localDensity) { TileCorner.toPx() } * k
+        val rimWidth = with(localDensity) { 0.5.dp.toPx() } * k
+        TileFaces.request(app.art.back, fw, fh, radius, rimWidth)
+    }
 
     // tvOS "jiggle" while the app is being moved.
     val wobble = if (moving && !reduced) {
@@ -252,7 +282,7 @@ fun AppTile(
     }
 
     Box(modifier.size(width, height)) {
-        if (showShadow && !AerialSettings.lite && DiagLayers.shows("shadow")) {
+        if ((keepShadow || showShadow) && !AerialSettings.lite && DiagLayers.shows("shadow")) {
             // A lifted tile casts a soft shadow below it, as cards do on tvOS. The system's
             // elevation shadow is too faint to read on a TV; this one is baked, so it costs one
             // image draw while a tile is lifted.
@@ -267,11 +297,11 @@ fun AppTile(
                         translationX = push.value.x
                         translationY = push.value.y + ShadowDrop.toPx() * lift
                         cameraDistance = 14f * density
-                        alpha = lift * opacity()
+                        alpha = if (showShadow) lift * opacity() else 0f
                         compositingStrategy = CompositingStrategy.ModulateAlpha
                     },
             ) {
-                val shadow = tileShadow(size.width.roundToInt(), size.height.roundToInt(), Corner.toPx(), ShadowBlur.toPx())
+                val shadow = tileShadow(size.width.roundToInt(), size.height.roundToInt(), TileCorner.toPx(), ShadowBlur.toPx())
                 translate(-shadow.ext, -shadow.ext) { drawImage(shadow.image) }
             }
         }
@@ -307,6 +337,7 @@ fun AppTile(
                     if (it.isFocused && !focused) Sounds.focusMoved()
                     focused = it.isFocused
                     if (it.isFocused) onFocused() else {
+                        onFocusLost()
                         pressed = false
                         longPressJob?.cancel()
                     }
@@ -407,7 +438,7 @@ fun AppTile(
                 }
                 .focusProperties {
                     if (rowEnd) right = FocusRequester.Cancel
-                    if (downFocusRequester != null) down = downFocusRequester
+                    if (upFocusRequester != null) up = upFocusRequester
                 }
                 .focusable(enabled),
         ) {
@@ -425,15 +456,24 @@ fun AppTile(
                 // tiles at rest were shrunk and lost a little.
                 val fw = focusedPx(size.width)
                 val fh = focusedPx(size.height)
-                // Made in the background (TileFaces.prepare). Until it is there the artwork is drawn
-                // as it is, inside the layer's rounded clip: nearly the same picture, and the tiles
-                // show at once instead of waiting for the faces.
+                // Made in the background (TileFaces.prepare). Never rasterize from onDraw: waiting
+                // for a face subscribes only this tile's artwork, so one finished face does not
+                // invalidate the drawing cache of every other tile on Home.
+                TileFaces.forDrawing(art.back, w, h)
+                TileFaces.forDrawing(art.back, fw, fh)
                 fun face(fw: Int, fh: Int): ImageBitmap? = TileFaces.ready(art.back, fw, fh)
-                    ?: if (TileFaces.background) null
-                    else TileFaces.face(art.back, fw, fh, Corner.toPx() * fw / w, 0.5.dp.toPx() * fw / w)
-                val shape = BitmapShader(smoothMask(w, h, Corner.toPx()), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
+                val shape = BitmapShader(smoothMask(w, h, TileCorner.toPx()), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP)
                     .apply { setLocalMatrix(Matrix().apply { setScale(size.width / w, size.height / h) }) }
-                val rim = tileRim(w, h, Corner.toPx(), 0.5.dp.toPx())
+                val rim = tileRim(w, h, TileCorner.toPx(), 0.5.dp.toPx())
+                // The sheen's shaders are built once per tile size, not on every animation frame;
+                // the lean only moves a reusable matrix (a fresh RadialGradient per frame was a
+                // native allocation on the main thread throughout the zoom).
+                val glint = RadialGradient(
+                    size.width * 0.3f, -size.height * 0.25f, size.width * 0.75f,
+                    Color.White.copy(alpha = 0.28f).toArgb(), Color.Transparent.toArgb(), Shader.TileMode.CLAMP,
+                )
+                val glintMatrix = Matrix()
+                val glintBrush = ShaderBrush(ComposeShader(glint, shape, PorterDuff.Mode.DST_IN))
 
                 /** Plate and logo in [pw]×[ph] face pixels, drawn once per frame. */
                 fun DrawScope.paint(pw: Int, ph: Int, lite: Boolean) {
@@ -444,7 +484,7 @@ fun AppTile(
                         // Novatek, Android 9) showed the focused tile square-cornered as Back
                         // started the screensaver (issue #654). Only until the face is made.
                         if (!rawLogged[0] && (focused || lift > 0.01f)) { rawLogged[0] = true; DiagLog.i("tile ${app.label} drawn before its face, ${pw}x$ph") }
-                        clipPath(smoothRectPath(Rect(0f, 0f, pw.toFloat(), ph.toFloat()), Corner.toPx() * pw / size.width)) {
+                        clipPath(smoothRectPath(Rect(0f, 0f, pw.toFloat(), ph.toFloat()), TileCorner.toPx() * pw / size.width)) {
                             drawImage(art.back, dstSize = IntSize(pw, ph), filterQuality = FilterQuality.Medium)
                         }
                     }
@@ -463,43 +503,51 @@ fun AppTile(
                 }
 
                 onDrawBehind {
-                    // Settled focus with its native-size face baked: the layer above stops zooming,
-                    // so draw the 338px face 1:1 on 338 screen pixels. Shrinking it into the tile's
-                    // 294px coordinates and letting the layer stretch it back was two GPU resamples
-                    // and left visible stairs on curves and diagonals (2026-12-03). Only the
-                    // in-flight frames still use the rest face and the layer's zoom.
+                    // Switch to the focused-size face at the midpoint of the zoom, as the spring
+                    // passes it, instead of only once settled: the blurred rest face stretched by
+                    // the full zoom for the whole trip read as a sudden pop when it changed at the
+                    // very end. The layer still zooms continuously throughout, so the picture never
+                    // jumps; once settled, the zoom stops and the face is drawn 1:1 on screen pixels
+                    // (issue #307; 2026-12-03).
                     val settled = scale >= FOCUSED_SCALE - 0.005f
-                    val pw = if (settled) fw else w
-                    val ph = if (settled) fh else h
-                    // Read here so the tile draws again when the faces it waits for are made.
-                    TileFaces.version
+                    val lifted = scale > (1f + FOCUSED_SCALE) / 2f
+                    if (lifted || settled) {
+                        // If the focused face is not made yet, start it now in the background;
+                        // this draw falls back to the rest face until it arrives.
+                        if (face(fw, fh) == null) {
+                            val k = fw.toFloat() / w
+                            TileFaces.request(art.back, fw, fh, TileCorner.toPx() * k, 0.5.dp.toPx() * k)
+                        }
+                    }
+                    val ready = if (lifted || settled) face(fw, fh) else null
+                    val useFocused = settled || ready != null
+                    val pw = if (useFocused) fw else w
+                    val ph = if (useFocused) fh else h
                     // Lite: no sheen (a shader per frame) and no parallax on the focused tile.
                     val lite = AerialSettings.lite
                     if (settled) {
                         // Centre the bigger face on the tile it replaces, so switching from the
                         // zoomed rest face does not jump the picture by (fw - w)/2 pixels.
-                        translate((w - pw) / 2f, (h - ph) / 2f) { paint(pw, ph, lite) }
+                        translate(((w - pw) / 2).toFloat(), ((h - ph) / 2).toFloat()) { paint(pw, ph, lite) }
                     } else {
                         scale(size.width / pw, size.height / ph, pivot = Offset.Zero) { paint(pw, ph, lite) }
                     }
                     if (lift > 0.01f) {
-                        // These overlays are baked at the tile's rest size and were scaled up by the
-                        // layer's zoom before web82. The zoom is now off once settled, so here they
-                        // must follow the same transform as the face: grow to pw×ph from the origin
-                        // AND shift by the same centering offset, or the sheen and rim sit (fw-w)/2
-                        // px down-right of the tile (2026-12-03).
-                        val shiftX = if (settled) (w - pw) / 2f else 0f
-                        val shiftY = if (settled) (h - ph) / 2f else 0f
+                        // These overlays are baked at the tile's rest size and follow the layer's
+                        // zoom. Only once settled (zoom off) do they grow to the focused face's
+                        // size and shift by the same centring offset as the face (2026-12-03).
+                        val scaled = settled
+                        val shiftX = if (scaled) ((w - pw) / 2).toFloat() else 0f
+                        val shiftY = if (scaled) ((h - ph) / 2).toFloat() else 0f
+                        val ow = if (scaled) pw else w
+                        val oh = if (scaled) ph else h
                         translate(shiftX, shiftY) {
-                            scale(pw.toFloat() / w, ph.toFloat() / h, pivot = Offset.Zero) {
+                            scale(ow.toFloat() / w, oh.toFloat() / h, pivot = Offset.Zero) {
                                 if (!lite) {
                                     // Light from above: a soft sheen across the top, brighter where the tile leans toward it.
-                                    val glintX = size.width * (0.3f + leanY.value / 7f * 0.25f)
-                                    val glint = RadialGradient(
-                                        glintX, -size.height * 0.25f, size.width * 0.75f,
-                                        Color.White.copy(alpha = 0.28f * lift).toArgb(), Color.Transparent.toArgb(), Shader.TileMode.CLAMP,
-                                    )
-                                    drawRect(ShaderBrush(ComposeShader(glint, shape, PorterDuff.Mode.DST_IN)), blendMode = BlendMode.Screen)
+                                    glintMatrix.setTranslate(leanY.value / 7f * size.width * 0.25f, 0f)
+                                    glint.setLocalMatrix(glintMatrix)
+                                    drawRect(glintBrush, alpha = lift, blendMode = BlendMode.Screen)
                                 }
                                 // A focused tile's rim catches a little more light.
                                 drawImage(rim, dstSize = full, alpha = 0.08f * lift)
@@ -528,7 +576,7 @@ fun AppTile(
                         translationX = push.value.x
                         translationY = push.value.y
                         cameraDistance = 14f * density
-                        alpha = ring * ringIn * opacity()
+                        alpha = if (showFrame) ring * ringIn * opacity() else 0f
                         // No offscreen buffer while fading: it would be only tile-sized and clip the
                         // frame down to the four corner arcs that reach inside the tile's bounds.
                         compositingStrategy = CompositingStrategy.ModulateAlpha
@@ -543,20 +591,13 @@ fun AppTile(
                 val pw = if (settled) focusedPx(size.width) else w
                 val ph = if (settled) focusedPx(size.height) else h
                 val k = pw.toFloat() / w
-                val gap = RingGap.toPx() * k
-                // The frame grows out from the tile to its place: drawn at its full gap, pulled in
-                // by what the gap still lacks.
-                val frame = ringFrame(pw, ph, Corner.toPx() * k, gap, RingWidth.toPx() * k, 1.dp.toPx() * k)
-                val e = frame.ext - gap * 0.6f * (1f - ringIn)
+                val frame = glassFrame(pw, ph, TileCorner.toPx() * k, 1.dp.toPx() * k)
+                val e = frame.ext
                 // When the layer stops zooming, centre the bigger frame on the tile it replaces,
                 // exactly as the face does, or every drawn pixel sits half a tile off.
                 val cx = if (settled) (w - pw) / 2f else 0f
                 val cy = if (settled) (h - ph) / 2f else 0f
-                translate(cx - e, cy - e) {
-                    scale((pw + 2 * e) / frame.image.width, (ph + 2 * e) / frame.image.height, pivot = Offset.Zero) {
-                        drawImage(frame.image)
-                    }
-                }
+                translate(cx - e, cy - e) { drawImage(frame.image) }
             }
         }
 
@@ -580,8 +621,7 @@ fun AppTile(
                     // Keep the shadow outside the text bounds when the name is dimmed or fading.
                     compositingStrategy = CompositingStrategy.ModulateAlpha
                     // Sits just under the lifted tile, and rises into place as it appears.
-                    translationY = height.toPx() * (scale - 1f) / 2f - (1f - lift) * 6.dp.toPx() +
-                        if (nameOnPlate) 0f else ring * ringIn * (RingGap + RingWidth).toPx() * scale
+                    translationY = height.toPx() * (scale - 1f) / 2f - (1f - lift) * 6.dp.toPx()
                 },
         )
     }
@@ -593,15 +633,12 @@ fun AppTile(
  * dark artwork still reads against black.
  */
 /**
- * A side of the focused tile in pixels: about [FOCUSED_SCALE] times [px], grown by the same whole
- * number of pixels at both ends, so a face of this size lands exactly on the screen's pixels. At
- * 294 px × 1.15 = 338.1 the face drifted across pixel boundaries and was resampled on the screen,
- * which cost about as much sharpness as the stretch it replaced (Xiaomi MiTV-MFTR0, issue #307).
+ * A side of the focused tile in pixels: [FOCUSED_SCALE] times [px], rounded to a whole pixel so
+ * the face lands exactly on the screen's pixels. With 144×81 dp (288×162 px) tiles and the 10/9
+ * zoom, both ends are exact 16:9 integer pixels (288×162 → 320×180), so the settled face is
+ * drawn 1:1 with uniform scale and no subpixel resampling; each side grows by a whole 16/9 px.
  */
-private fun focusedPx(px: Float): Int {
-    val r = px.roundToInt()
-    return r + 2 * (r * (FOCUSED_SCALE - 1f) / 2f).roundToInt()
-}
+private fun focusedPx(px: Float): Int = (px * FOCUSED_SCALE).roundToInt()
 
 /** The tile's zoom for [scale], per axis, so that at [FOCUSED_SCALE] each side is exactly [focusedPx]. */
 private fun GraphicsLayerScope.zoom(scale: Float) {
@@ -618,15 +655,24 @@ private fun GraphicsLayerScope.zoom(scale: Float) {
  * Kept while the artwork is: AppCatalog keeps that as long as the app is installed and unchanged.
  */
 object TileFaces {
-    private val made = java.util.WeakHashMap<ImageBitmap, HashMap<Long, ImageBitmap>>()
+    private data class FaceKey(val owner: Long, val size: Long)
+    private val owners = java.util.WeakHashMap<ImageBitmap, Long>()
+    private var serial = 0L
+    private val made = LinkedHashMap<FaceKey, ImageBitmap>(32, 0.75f, true)
+    private var bytes = 0L
+    // Rest faces (the ones every tile shows) are kept; focused faces, about 250 KB each, share the
+    // rest of the budget and go first, so walking the grid never pushes a tile's rest face out.
+    private const val MAX_BYTES = 14L * 1024 * 1024
+    private const val MAX_REST_BYTES = 9L * 1024 * 1024
+    /** Only tiles missing a face subscribe; one finished face must not re-record every other tile. */
+    private val waiting = java.util.WeakHashMap<ImageBitmap, MutableState<Boolean>>()
+    /** Background jobs asked for by a tile at focus time, deduplicated per face. */
+    private val requesting = HashSet<FaceKey>()
+    private val workers = java.util.concurrent.Executors.newFixedThreadPool(2) { r ->
+        Thread(r, "tile-face").apply { isDaemon = true }
+    }
 
-    /** Bumped when [prepare] has made a batch; tiles read it while drawing. */
-    var version by mutableIntStateOf(0); private set
-
-    /** Set while [prepare] is making faces: a tile then draws its artwork until its face is made. */
-    @Volatile var background = false; private set
-
-    /** The size [prepare] last made the faces at rest, packed as in [made]'s keys. */
+    /** The size [prepare] last made the faces at rest, packed as in [FaceKey.size]. */
     @Volatile private var restKey = 0L
 
     /**
@@ -635,18 +681,87 @@ object TileFaces {
      */
     fun trimMemory() = synchronized(made) {
         val keep = restKey
-        for (sizes in made.values) sizes.keys.retainAll { it == keep }
+        made.keys.retainAll { it.size == keep }
+        bytes = made.values.sumOf { it.width.toLong() * it.height * 4 }
+        synchronized(waiting) { waiting.clear() }
+        synchronized(made) { requesting.clear() }
     }
 
+    private fun key(back: ImageBitmap, w: Int, h: Int): FaceKey? =
+        owners[back]?.let { FaceKey(it, (w.toLong() shl 32) or h.toLong()) }
+
     fun ready(back: ImageBitmap, w: Int, h: Int): ImageBitmap? =
-        synchronized(made) { made[back]?.get((w.toLong() shl 32) or h.toLong()) }
+        synchronized(made) { key(back, w, h)?.let { made[it] } }
+
+    /** Read while recording the tile's drawing cache: subscribe only this artwork's completion. */
+    fun forDrawing(back: ImageBitmap, w: Int, h: Int): ImageBitmap? {
+        val hit = ready(back, w, h)
+        if (hit != null) return hit
+        val state = synchronized(waiting) { waiting.getOrPut(back) { mutableStateOf(false) } }
+        state.value
+        return null
+    }
+
+    /** Makes a face off the main thread if it is missing; a no-op while one is already queued. */
+    fun request(back: ImageBitmap, w: Int, h: Int, radius: Float, rimWidth: Float) {
+        if (w <= 0 || h <= 0) return
+        val fk = synchronized(made) {
+            val owner = owners.getOrPut(back) { ++serial }
+            val k = FaceKey(owner, (w.toLong() shl 32) or h.toLong())
+            if (made.containsKey(k) || !requesting.add(k)) return
+            k
+        }
+        runCatching {
+            workers.execute {
+                try { face(back, w, h, radius, rimWidth) } finally { synchronized(made) { requesting.remove(fk) } }
+            }
+        }.onFailure { synchronized(made) { requesting.remove(fk) } }
+    }
 
     fun face(back: ImageBitmap, w: Int, h: Int, radius: Float, rimWidth: Float): ImageBitmap {
-        val key = (w.toLong() shl 32) or h.toLong()
-        synchronized(made) { made[back]?.get(key) }?.let { return it }
-        val face = tileFace(back, w, h, radius, rimWidth)
-        synchronized(made) { made.getOrPut(back) { HashMap(2) }[key] = face }
-        return face
+        val size = (w.toLong() shl 32) or h.toLong()
+        val owner = synchronized(made) { owners.getOrPut(back) { ++serial } }
+        val fk = FaceKey(owner, size)
+        synchronized(made) { made[fk] }?.let { return it }
+        // Serialize workers for this one image; readers never wait for drawing.
+        return synchronized(back) {
+            synchronized(made) { made[fk] }?.let { return@synchronized it }
+            val face = tileFace(back, w, h, radius, rimWidth)
+            val cost = face.width.toLong() * face.height * 4
+            val pending = synchronized(made) {
+                if (cost > MAX_BYTES) {
+                    synchronized(waiting) { waiting.remove(back) }
+                } else {
+                    made[fk] = face
+                    bytes += cost
+                    val keep = restKey
+                    // Evict in two passes: focused faces first (never letting rest faces go while a
+                    // focused one still can), then rest faces oldest first if they alone overflow.
+                    var itr = made.entries.iterator()
+                    while (bytes > MAX_BYTES && itr.hasNext()) {
+                        val e = itr.next()
+                        if (e.key.size == keep) continue
+                        bytes -= e.value.width.toLong() * e.value.height * 4
+                        itr.remove()
+                    }
+                    var rest = 0L
+                    for (e in made) if (e.key.size == keep) rest += e.value.width.toLong() * e.value.height * 4
+                    itr = made.entries.iterator()
+                    while (rest > MAX_REST_BYTES && itr.hasNext()) {
+                        val e = itr.next()
+                        if (e.key.size != keep) continue
+                        val c = e.value.width.toLong() * e.value.height * 4
+                        bytes -= c
+                        rest -= c
+                        itr.remove()
+                    }
+                    synchronized(waiting) { waiting.remove(back) }
+                }
+            }
+            // Publish in a fresh snapshot so a waiter created in the same global snapshot sees it.
+            if (pending != null) Snapshot.withMutableSnapshot { pending.value = true }
+            face
+        }
     }
 
     /**
@@ -661,7 +776,7 @@ object TileFaces {
         val h = tileH.roundToInt()
         val fw = if (focused) focusedPx(tileW) else w
         val fh = if (focused) focusedPx(tileH) else h
-        val radius = Corner.value * density * fw / w
+        val radius = TileCorner.value * density * fw / w
         val rim = 0.5f * density * fw / w
         if (!focused) {
             val key = (w.toLong() shl 32) or h.toLong()
@@ -672,17 +787,9 @@ object TileFaces {
         }
         val todo = arts.distinctBy { System.identityHashCode(it.back) }.filter { ready(it.back, fw, fh) == null }
         if (todo.isEmpty()) return@coroutineScope
-        // Only for the faces at rest: the focused ones are made ahead of need, and a tile focused
-        // before its turn still makes its own.
-        if (!focused) background = true
-        try {
-            // A few at a time, so the tiles appear in order (and Home's first frames keep a core).
-            for (batch in todo.chunked(BATCH)) {
-                batch.map { art -> async { runCatching { face(art.back, fw, fh, radius, rim) } } }.awaitAll()
-                withContext(Dispatchers.Main) { version++ }
-            }
-        } finally {
-            if (!focused) background = false
+        // A few at a time, so the tiles appear in order (and Home's first frames keep a core).
+        for (batch in todo.chunked(BATCH)) {
+            batch.map { art -> async { runCatching { face(art.back, fw, fh, radius, rim) } } }.awaitAll()
         }
     }
 
@@ -755,58 +862,111 @@ private fun tileShadow(w: Int, h: Int, corner: Float, blur: Float): TileShadow =
     TileShadow(bitmap.frozen().asImageBitmap(), ext)
 }
 
-/** The high-contrast frame at its full gap; [ext] px of the picture lie outside the tile on each side. */
-private class RingFrame(val image: ImageBitmap, val ext: Float)
+/** The borderless glass focus lens; [ext] px of clear padding lie outside the tile on each side. */
+internal class GlassFrame(val image: ImageBitmap, val ext: Float)
 
-private fun ringFrame(w: Int, h: Int, corner: Float, gap: Float, width: Float, dp: Float): RingFrame =
-    baked(listOf("ring", w, h, corner, gap, width, dp)) {
-        val out = gap + width / 2
-        val halo = gap + width + dp
-        val ext = ceil(halo + dp + 1f)
-        val bw = w + 2 * ext.toInt()
-        val bh = h + 2 * ext.toInt()
+/**
+ * Clear glass over the tile itself, no frame around it: a faint diagonal sheen across the face,
+ * two fine edge lights (a soft dark line under a white one) that pick out the continuous outline
+ * on both dark and bright wallpapers. Baked at [FACE_SS] and averaged down so the arcs stay smooth.
+ */
+internal fun glassFrame(w: Int, h: Int, corner: Float, dp: Float): GlassFrame =
+    baked(listOf("glass", w, h, corner, dp)) {
+        val ext = ceil(8f * dp).toInt()
+        val bw = w + 2 * ext
+        val bh = h + 2 * ext
         val ss = FACE_SS
-        // Each band is a FILL of its outer outline followed by a CLEAR of the inner one. Skia draws
-        // a round rect as one primitive: its straight edge meets the arc at an analytically exact
-        // tangent, so there is no bezier join to flatten into a step. The continuous-corner path
-        // was smooth along the arc but left visible stairs exactly where its cubic transition met
-        // the straight edge (2026-12-10). Bands are laid outermost first and do not overlap, so a
-        // later CLEAR never cuts into an earlier one.
         val big = createBitmap(bw * ss, bh * ss)
         val canvas = android.graphics.Canvas(big).apply {
             scale(ss.toFloat(), ss.toFloat())
-            translate(ext, ext)
+            translate(ext.toFloat(), ext.toFloat())
         }
-        fun band(outer: Float, inner: Float, paint: Paint) {
-            canvas.drawRoundRect(-outer, -outer, w + outer, h + outer, corner + outer, corner + outer, paint)
-            canvas.drawRoundRect(
-                -inner, -inner, w + inner, h + inner, corner + inner, corner + inner,
-                Paint(Paint.ANTI_ALIAS_FLAG).apply { xfermode = PorterDuffXfermode(PorterDuff.Mode.CLEAR) },
-            )
-        }
-        // A faint dark edge outside the white one keeps the frame visible over bright sky or snow.
-        band(halo + dp, halo - dp, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.Black.copy(alpha = 0.3f).toArgb()
-        })
-        // Lit like the glass it sits on: brightest where light falls from the top left and at the
-        // far corner, still near white everywhere so it reads from across the room.
-        band(out + width / 2, out - width / 2, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+        val edge = smoothRectPath(Rect(-0.25f * dp, -0.25f * dp, w + 0.25f * dp, h + 0.25f * dp), (corner + 0.25f * dp).coerceAtLeast(0f)).asAndroidPath()
+        // Glass sheen: brighter where light enters at the top left, a touch again at the far corner.
+        canvas.drawPath(edge, Paint(Paint.ANTI_ALIAS_FLAG).apply {
             shader = LinearGradient(
-                -out, -out, w + out, h + out,
-                intArrayOf(
-                    Color.White.toArgb(),
-                    Color.White.copy(alpha = 0.78f).toArgb(),
-                    Color.White.copy(alpha = 0.94f).toArgb(),
-                ),
-                floatArrayOf(0f, 0.45f, 1f),
+                0f, 0f, w * 0.10f, h.toFloat(),
+                intArrayOf(0x48ffffff, 0x00ffffff, 0x00ffffff, 0x1cffffff),
+                floatArrayOf(0f, 0.32f, 0.76f, 1f),
                 Shader.TileMode.CLAMP,
             )
         })
-        // A thin inner line of light, the glass's thickness.
-        band(out - width / 2 - 0.25f * dp, out - width / 2 - 1.25f * dp, Paint(Paint.ANTI_ALIAS_FLAG).apply {
-            color = Color.White.copy(alpha = 0.35f).toArgb()
-        })
+        fun stroke(widthDp: Float, color: Int = 0, shader: Shader? = null) {
+            val p = Paint(Paint.ANTI_ALIAS_FLAG).apply {
+                style = Paint.Style.STROKE
+                strokeWidth = widthDp * dp
+                if (shader != null) this.shader = shader else this.color = color
+            }
+            canvas.drawPath(edge, p)
+        }
+        // A soft dark line under the highlight keeps the glass edge legible over bright sky.
+        stroke(3.25f, 0x80000000.toInt())
+        stroke(1.75f, shader = LinearGradient(
+            0f, 0f, w.toFloat(), h.toFloat(),
+            intArrayOf(-1, 0xb0ffffff.toInt(), 0x60ffffff, 0xb0ffffff.toInt(), -1),
+            null, Shader.TileMode.CLAMP,
+        ))
         val small = boxFit(big, bw, bh)
         big.recycle()
-        RingFrame(small.frozen().asImageBitmap(), ext)
+        GlassFrame(small.frozen().asImageBitmap(), ext.toFloat())
     }
+
+/**
+ * Just the glass sheen, with no edge lines: Standard's sliding highlight, laid over the tile as it
+ * grows. Same diagonal light as the glass lens, baked alone so no border shows on the tile.
+ */
+internal fun glassSheen(w: Int, h: Int, corner: Float): ImageBitmap =
+    baked(listOf("glass-sheen", w, h, corner)) {
+        val ss = FACE_SS
+        val big = createBitmap(w * ss, h * ss)
+        val canvas = android.graphics.Canvas(big).apply { scale(ss.toFloat(), ss.toFloat()) }
+        val edge = smoothRectPath(Rect(0f, 0f, w.toFloat(), h.toFloat()), corner).asAndroidPath()
+        canvas.drawPath(edge, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, w * 0.10f, h.toFloat(),
+                intArrayOf(0x48ffffff, 0x00ffffff, 0x00ffffff, 0x1cffffff),
+                floatArrayOf(0f, 0.32f, 0.76f, 1f),
+                Shader.TileMode.CLAMP,
+            )
+        })
+        val small = boxFit(big, w, h)
+        big.recycle()
+        small.frozen().asImageBitmap()
+    }
+
+/**
+ * The light fill under Standard's moving sheen: a faint wash inside the rounded outline, so the
+ * highlight reads as one complete pane of glass sliding along, not just a streak of light.
+ */
+internal fun glassFill(w: Int, h: Int, corner: Float): ImageBitmap =
+    baked(listOf("glass-fill", w, h, corner)) {
+        val ss = FACE_SS
+        val big = createBitmap(w * ss, h * ss)
+        val canvas = android.graphics.Canvas(big).apply { scale(ss.toFloat(), ss.toFloat()) }
+        val edge = smoothRectPath(Rect(0f, 0f, w.toFloat(), h.toFloat()), corner).asAndroidPath()
+        canvas.drawPath(edge, Paint(Paint.ANTI_ALIAS_FLAG).apply {
+            shader = LinearGradient(
+                0f, 0f, 0f, h.toFloat(),
+                intArrayOf(0x2cffffff, 0x16ffffff), null, Shader.TileMode.CLAMP,
+            )
+        })
+        val small = boxFit(big, w, h)
+        big.recycle()
+        small.frozen().asImageBitmap()
+    }
+
+/** One moving specular sweep, its mask and gradients built once per tile size. */
+internal class GlassSweep(val w: Int, val h: Int, radius: Float) {
+    private val shift = Matrix()
+    private val sweep = android.graphics.LinearGradient(
+        0f, 0f, w * 0.43f, h * 0.18f,
+        intArrayOf(0x00ffffff, 0x50ffffff, 0x00ffffff), null, Shader.TileMode.CLAMP,
+    )
+    val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG).apply {
+        shader = ComposeShader(sweep, BitmapShader(smoothMask(w, h, radius), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP), PorterDuff.Mode.DST_IN)
+    }
+    fun move(progress: Float) {
+        shift.setTranslate(w * (1.6f * (1f - progress) - 0.53f), 0f)
+        sweep.setLocalMatrix(shift)
+    }
+}

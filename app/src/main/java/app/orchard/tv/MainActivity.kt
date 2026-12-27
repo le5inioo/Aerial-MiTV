@@ -29,6 +29,7 @@ import android.view.Choreographer
 import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
 import android.view.ViewTreeObserver
 import android.view.WindowManager
 import android.provider.Settings
@@ -100,8 +101,11 @@ import app.orchard.tv.system.NetKind
 import app.orchard.tv.system.SystemProbe
 import app.orchard.tv.system.HisenseSources
 import app.orchard.tv.system.KonkaSources
+import app.orchard.tv.system.EXTRA_FROM_HOME_KEY
 import app.orchard.tv.system.HomeReopen
+import app.orchard.tv.system.LatePress
 import app.orchard.tv.system.LaunchFallback
+import app.orchard.tv.system.returnsFromRecents
 import app.orchard.tv.system.settingsLaunchIntent
 import app.orchard.tv.update.SelfCompile
 import app.orchard.tv.update.Updates
@@ -350,6 +354,12 @@ class MainActivity : ComponentActivity() {
                         onUninstall = { open(Intent(Intent.ACTION_DELETE, Uri.fromParts("package", it, null)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) },
                         // Posted so the key-up of the Back press that started it does not end it at once.
                         onStartScreensaver = { idleHandler.postDelayed({ startScreensaver(asked = true) }, 150) },
+                        // A long-pressed OK keeps repeating until lifted; arm the swallow first.
+                        // The settings sheet stays open underneath; leaving the preview returns to it.
+                        onPreviewScreensaver = {
+                            armPreviewHold()
+                            idleHandler.postDelayed({ startScreensaver(asked = true) }, 150)
+                        },
                     )
                 }
             }
@@ -510,6 +520,7 @@ class MainActivity : ComponentActivity() {
     private val screenOnReceiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             if (intent.action == Intent.ACTION_SCREEN_OFF) {
+                screenOffAt = SystemClock.uptimeMillis()
                 DiagLog.i("screen off")
                 BootOpen.noteScreenOff(context)
                 return
@@ -808,6 +819,9 @@ class MainActivity : ComponentActivity() {
         // A parent who left Kids mode has walked away.
         Restricted.rearm()
         if (Wallpapers.screensaver == ScreensaverMode.System) {
+            // The firmware's own screensaver does not go through hideScreensaver; the sheet stayed
+            // open underneath, so there is no return tick to send.
+            previewReturnToSheet = false
             if (asked && !SystemScreensaver.startFirmware(this)) DiagLog.i("no system screensaver to start")
             return
         }
@@ -965,6 +979,18 @@ class MainActivity : ComponentActivity() {
     }
     private var swallowKeyUp = -1
 
+    /**
+     * While the OK key is held to preview a screensaver from the settings panel, its repeats keep
+     * arriving after the preview starts. Those would immediately wake (end) the screensaver, so
+     * swallow every key of that press until it is lifted (with a timeout in case no lift arrives).
+     */
+    private var previewHoldUntil = 0L
+    private var previewReturnToSheet = false
+    private fun armPreviewHold() {
+        previewHoldUntil = SystemClock.uptimeMillis() + 6000L
+        previewReturnToSheet = true
+    }
+
     /** Keys whose press reached Aerial and which have not been lifted yet; see dispatchKeyEvent. */
     private val keysDown = HashSet<Int>()
 
@@ -1087,7 +1113,12 @@ class MainActivity : ComponentActivity() {
      *   paused player back over the viewer's next move.
      */
     private fun hideScreensaver(woken: Boolean = false) {
-        if (vm.screensaverVisible) DiagLog.i("screensaver ends")
+        val wasVisible = vm.screensaverVisible
+        if (wasVisible) DiagLog.i("screensaver ends")
+        if (wasVisible && previewReturnToSheet) {
+            previewReturnToSheet = false
+            vm.saverPreviewReturn++
+        }
         vm.screensaverVisible = false
         vm.screensaverSkips.cancel()
         idleHandler.removeCallbacks(releaseScreen)
@@ -1099,8 +1130,17 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    private val latePress = LatePress(ViewConfiguration.getLongPressTimeout().toLong())
+
+    /** The late keys were looked into, once per Home; see HomeGuardService.keysComeLate. */
+    private var lateKeysLooked = false
+
     override fun dispatchKeyEvent(event: KeyEvent): Boolean {
         if (locked) return super.dispatchKeyEvent(event)
+        if (SystemClock.uptimeMillis() < previewHoldUntil) {
+            if (event.action == KeyEvent.ACTION_UP) previewHoldUntil = 0L
+            return true
+        }
         if (event.keyCode == dreamWokeKey) {
             DiagLog.i("key ${KeyEvent.keyCodeToString(event.keyCode)} #${event.repeatCount} is the rest of the press that woke the dream")
             if (event.action == KeyEvent.ACTION_UP) { dreamWokeKey = -1; return true }
@@ -1113,7 +1153,17 @@ class MainActivity : ComponentActivity() {
             volumeAtLift = volumeNow()
         }
         if (keysLogged++ < 200) DiagLog.i("key ${KeyEvent.keyCodeToString(event.keyCode)} ${if (event.action == KeyEvent.ACTION_DOWN) "down" else "up"} #${event.repeatCount} at ${event.eventTime}, view focused ${currentFocus != null}")
+        if (latePress.drops(event.action, event.keyCode, event.repeatCount, event.eventTime, SystemClock.uptimeMillis())) return true
+        if (latePress.inARow >= LATE_PRESSES && !lateKeysLooked &&
+            event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN &&
+            event.keyCode != KeyEvent.KEYCODE_VOLUME_MUTE
+        ) {
+            lateKeysLooked = true
+            HomeGuardService.keysComeLate(this)
+        }
         restartIdleTimer()
+        // A one-time tip over the media-library screensaver owns every key until acknowledged.
+        if (vm.screensaverVisible && vm.screensaverSkips.onHintKey(event)) return true
         // A lift whose press never reached Aerial: Coocaa C10's hotkey service takes the press of
         // its focus and settings keys and lets only the lift through (issue #915, the reporter's
         // WindowManager log). In the screensaver that lift ends it as a press would.
@@ -1181,12 +1231,29 @@ class MainActivity : ComponentActivity() {
         // and checked it). Aerial's own starts of this activity all carry ACTION_MAIN.
         val homeByComponent = intent.action == null && intent.component?.packageName == packageName
         if (intent.hasCategory(Intent.CATEGORY_HOME) || intent.action == Intent.ACTION_MAIN || homeByComponent) {
+            if (broughtBackByRecents(intent)) {
+                DiagLog.i("Home started from the recent apps; it stays as it was left")
+                openedAppSinceHome = false
+                return
+            }
             // Since 1.11 Home Guard answers Home from an app by bringing Aerial back with this same
             // intent, so the intent alone cannot tell Home-on-Home from coming back from an app.
             vm.onHomePressed(resetFocus = !openedAppSinceHome)
             openedAppSinceHome = false
         }
     }
+
+    /**
+     * Back in the recent apps, opened over Aerial, does not close them: SystemUI starts Home with
+     * the action and category the Home key starts it with, but no FROM_HOME_KEY. Taken for the key,
+     * it put Home back on its first tile and shut the open folder (issue #2098).
+     */
+    private fun broughtBackByRecents(intent: Intent): Boolean = Build.VERSION.SDK_INT >= 22 &&
+        intent.hasCategory(Intent.CATEGORY_HOME) && !intent.hasExtra(EXTRA_FROM_HOME_KEY) &&
+        returnsFromRecents(referrer?.host, SystemClock.uptimeMillis(), awayFrom = pausedAt, screenOffAt = screenOffAt)
+
+    private var pausedAt = Long.MIN_VALUE / 2
+    private var screenOffAt = Long.MIN_VALUE / 2
 
     override fun onStart() {
         super.onStart()
@@ -1336,6 +1403,7 @@ class MainActivity : ComponentActivity() {
         super.onPause()
         if (locked) return
         vm.resumed = false
+        pausedAt = SystemClock.uptimeMillis()
         if (minuteReceiverOn) { runCatching { unregisterReceiver(minuteReceiver) }; minuteReceiverOn = false }
         KidsWatch.homeInFront = false
         Updates.onHomePaused()
@@ -1431,6 +1499,11 @@ class MainActivity : ComponentActivity() {
         try {
             FilmAfterInput.noteOpened(this, app.launchIntent())
             if (app.source != null) allowInputThroughHome(app.launchIntent())
+            // The visit is for that screen alone: Back out of it uncovers PatchWall's home, which
+            // then goes the way of any stock launcher (Xiaomi children's desk, issue #2080).
+            if (app.shortcut != null && isHomeApp(app.component.packageName)) {
+                HomeGuardService.allowStockLauncher(this, place = app.component)
+            }
             if (HisenseSources.open(this, app.launchIntent())) return
             // Xiaomi's kids app answers two tiles: our shortcut (ENTER_KIDS_MODE, package
             // com.mitv.tvhome) and the app's own launcher entry (com.mitv.tvhome.othertv.dbsc,
@@ -1778,6 +1851,9 @@ class MainActivity : ComponentActivity() {
          * opened: its boot screen, or its home activity that comes before it (issue #963).
          */
         const val EXTRA_REOPEN_BOOT = "app.orchard.tv.REOPEN_BOOT"
+
+        /** Presses in a row 450 ms late before Home Guard looks at why; see LatePress. */
+        private const val LATE_PRESSES = 3
 
         /** How long after the key that woke a screensaver other keys are still taken as waking it. */
         const val WAKE_QUIET_MS = 400L

@@ -28,6 +28,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -112,6 +114,14 @@ object Wallpapers {
      */
     const val WEBHOST = "webhost"
     const val WEBHOST_URL = "http://192.168.2.7:5678/"
+    /** Refresh intervals offered on the TV for the image host's wallpaper and screensaver, in seconds. */
+    val WEBHOST_REFRESH_CHOICES = listOf(10, 20, 30, 60)
+    private const val DEFAULT_WEBHOST_REFRESH_SEC = 20
+    /** Bumped whenever either side's image-host interval changes; Compose timers key on it. */
+    private val webHostRefreshVersion = MutableStateFlow(0L)
+    val webHostRefreshVersionState: StateFlow<Long> get() = webHostRefreshVersion
+    private fun hostRefreshKey(wallpaper: Boolean) =
+        if (wallpaper) "webhost_refresh_sec_wallpaper" else "webhost_refresh_sec_saver"
     /**
      * The owner's Emby library: one film's backdrop each time Home comes back, fetched from the
      * active "server + account" connection kept on the TV ([Emby]). A picture is kept, not a
@@ -1365,6 +1375,24 @@ object Wallpapers {
         if (started && webhostWanted()) webhostPool.ensure()
     }
 
+    /** How often one side's image host takes a new picture, in seconds. */
+    fun webHostRefreshSeconds(wallpaper: Boolean = true): Int {
+        val key = hostRefreshKey(wallpaper)
+        val sec = if (prefs.contains(key)) prefs.getInt(key, DEFAULT_WEBHOST_REFRESH_SEC)
+                  else prefs.getInt("webhost_refresh_sec", DEFAULT_WEBHOST_REFRESH_SEC)
+        return if (sec in WEBHOST_REFRESH_CHOICES) sec else DEFAULT_WEBHOST_REFRESH_SEC
+    }
+
+    fun webHostRefreshMs(wallpaper: Boolean = true): Long = webHostRefreshSeconds(wallpaper) * 1000L
+
+    fun setWebHostRefreshSeconds(sec: Int, wallpaper: Boolean = true): Boolean {
+        if (sec !in WEBHOST_REFRESH_CHOICES) return false
+        if (webHostRefreshSeconds(wallpaper) == sec) return false
+        prefs.edit { putInt(hostRefreshKey(wallpaper), sec) }
+        webHostRefreshVersion.value += 1
+        return true
+    }
+
     // ---- the owner's Emby library ----
 
     /** When a backdrop was last dealt, so Home's bounces deal once. */
@@ -1561,6 +1589,28 @@ object Wallpapers {
     }
 
     /**
+     * The current film's backdrop was swapped for another of its images (a long press on the
+     * heart). Re-bake just the Home picture from the new file on disk; the film's logo, details
+     * and dot row stay as they are. [rebuildBackdrop] keys on the picture's mtime, so the changed
+     * file refreshes it without touching anything else.
+     */
+    fun embyBackdropChanged() {
+        if (embyWanted()) rebuildBackdrop()
+    }
+
+    /** One-time tip: holding OK on a focused dot swaps the current film's backdrop. */
+    fun dotSwapHintNeeded(): Boolean = !prefs.getBoolean("emby_dot_swap_hint_ack", false)
+    fun dotSwapHintAck() { prefs.edit { putBoolean("emby_dot_swap_hint_ack", true) } }
+
+    /** One-time tip: holding Right in the media-library screensaver swaps the backdrop. */
+    fun saverSwapHintNeeded(): Boolean = !prefs.getBoolean("emby_saver_swap_hint_ack", false)
+    fun saverSwapHintAck() { prefs.edit { putBoolean("emby_saver_swap_hint_ack", true) } }
+
+    /** One-time tip: holding OK on a screensaver type previews that screensaver. */
+    fun saverPreviewHintNeeded(): Boolean = !prefs.getBoolean("saver_preview_hint_ack", false)
+    fun saverPreviewHintAck() { prefs.edit { putBoolean("saver_preview_hint_ack", true) } }
+
+    /**
      * Called after the phone page adds, edits, removes or switches an Emby connection. A new login
      * is fetched at once; the old picture is kept when the server could not be reached, since that
      * is better than a blank wallpaper while the NAS is off.
@@ -1582,6 +1632,45 @@ object Wallpapers {
         if (selectedId == EMBY || (selectedId == PER_APP && perApp[shownPerApp] == EMBY)) {
             rebuildBackdrop()
             refreshEmby(force = true)
+        }
+    }
+
+    /**
+     * Bans the film behind the broken-heart button and swaps only its dot for one new film, so
+     * the other four dots stay in place. Falls back to a full row rebuild if no replacement can
+     * be drawn or staged, so the banned picture never lingers on screen (the owner, 2026-12-23).
+     */
+    fun banEmby(name: String, id: String, onDone: (Boolean) -> Unit) {
+        val row = embyPicks
+        val at = row.indexOfFirst { it.id == id || (name.isNotBlank() && it.name.equals(name, true)) }
+        if (at < 0 || row.size < 2) {
+            val ok = Emby.addBan(name, id, "")
+            if (ok) embyChanged(clearPicture = true)
+            onDone(ok)
+            return
+        }
+        scope.launch(Dispatchers.IO) {
+            val exclude = row.map { it.key() }.toSet()
+            val replacement = Emby.replacementPick(exclude)
+            val ok = Emby.addBan(name, id, "", keepPicture = true)
+            if (ok && replacement != null && Emby.stage(replacement)) {
+                withContext(Dispatchers.Main) {
+                    embyPicks = row.mapIndexed { i, pick -> if (i == at) replacement else pick }
+                    embyPickActive = at
+                    embyPickChosen = false
+                    embyPickStep = 1
+                }
+                publishEmby()
+                DiagLog.i("emby: replaced banned dot $at with ${replacement.name}")
+                withContext(Dispatchers.Main) { onDone(true) }
+            } else {
+                // The rule is already saved; clear the banned picture and rebuild a safe row.
+                withContext(Dispatchers.Main) {
+                    Emby.clearPicture()
+                    embyChanged(clearPicture = true)
+                    onDone(ok)
+                }
+            }
         }
     }
 
@@ -2370,7 +2459,7 @@ object Wallpapers {
                 films.map { Wallpaper(VIDEO_PREFIX + it.id, WallpaperKind.Video, it.name.substringBeforeLast('.').ifBlank { it.name }) }
         val inputs = sources.map { (id, name) -> Wallpaper(SOURCE_PREFIX + id, WallpaperKind.Source, name) }
         val webhost = Wallpaper(WEBHOST, WallpaperKind.Webhost, if (zh) "个人图床" else "My Image Host")
-        val emby = Wallpaper(EMBY, WallpaperKind.Emby, if (zh) "Emby 媒体库" else "Emby Library")
+        val emby = Wallpaper(EMBY, WallpaperKind.Emby, if (zh) "影视墙" else "Emby Library")
         items = listOf(live) + videos + daily + builtins + photos + auto + perAppCard +
             listOf(webhost, emby) + inputs
     }

@@ -163,6 +163,8 @@ class HomeViewModel(app: Application) : AndroidViewModel(app) {
 
     /** Aerial's screensaver is up (see MainActivity's idle timer). */
     var screensaverVisible by mutableStateOf(false)
+    /** Bumped when a screensaver preview ends, so the settings sheet returns focus to its tab. */
+    var saverPreviewReturn by mutableStateOf(0)
     val screensaverSkips = ScreensaverSkips()
 
     /** The phone page's arranging: the tile menu's steps, without the focus moves that go with them on the TV. */

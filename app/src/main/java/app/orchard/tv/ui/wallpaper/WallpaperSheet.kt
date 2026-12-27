@@ -16,13 +16,7 @@ import androidx.compose.animation.slideOutVertically
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.horizontalScroll
-import androidx.compose.foundation.relocation.BringIntoViewResponder
-import androidx.compose.foundation.relocation.bringIntoViewRequester
-import androidx.compose.foundation.relocation.bringIntoViewResponder
-import androidx.compose.ui.geometry.Rect
-import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -61,11 +55,13 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusProperties
 import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.input.key.KeyEvent
 import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.ImageBitmap
@@ -91,6 +87,7 @@ import app.orchard.tv.settings.UiSounds
 import app.orchard.tv.settings.Effects
 import app.orchard.tv.system.Sounds
 import app.orchard.tv.system.SystemProbe
+import app.orchard.tv.ui.home.SwapHint
 import app.orchard.tv.ui.components.Pressable
 import app.orchard.tv.ui.components.consumeTaps
 import app.orchard.tv.ui.components.dismissOnTap
@@ -102,6 +99,7 @@ import app.orchard.tv.ui.theme.Glyph
 import app.orchard.tv.ui.theme.GlyphIcon
 import app.orchard.tv.ui.theme.Motion
 import app.orchard.tv.ui.theme.Palette
+import app.orchard.tv.ui.theme.panelText
 import app.orchard.tv.ui.theme.Type
 import app.orchard.tv.wallpaper.PhoneServer
 import app.orchard.tv.wallpaper.Emby
@@ -115,7 +113,6 @@ import app.orchard.tv.wallpaper.WallpaperKind
 import app.orchard.tv.wallpaper.Wallpapers
 import app.orchard.tv.wallpaper.WebHost
 import app.orchard.tv.weather.Weather
-import app.orchard.tv.weather.WeatherKind
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -148,6 +145,8 @@ fun WallpaperSheet(
     onSettled: (Boolean) -> Unit = {},
     /** Draw the closed sheet once, nearly clear, so that its first opening is not its first draw (HomeScreen). */
     warm: Boolean = false,
+    /** Bumped when a screensaver preview ends, to put focus back on the chip that started it. */
+    returnFocusTick: Int = 0,
 ) {
     val context = LocalContext.current
     var phoneUrl by remember { mutableStateOf<String?>(null) }
@@ -159,6 +158,17 @@ fun WallpaperSheet(
     // instead of the row that opened it (the owner, 2026-11-12). Give it back explicitly.
     var lastTile by remember { mutableStateOf(0) }
     val tileFocus = remember { Array(Wallpapers.PER_APP_SLOTS) { FocusRequester() } }
+    // Up from the top of a tab's menu always lands on that same tab, never a neighbour.
+    val tabFocus = remember { Array(SheetTab.entries.size) { FocusRequester() } }
+    // One-time long-press preview tip for the screensaver type row; keeps the chip to return focus to.
+    var previewHint by remember { mutableStateOf<FocusRequester?>(null) }
+    // The chip whose long press started a preview: focus returns here when the preview ends.
+    var previewReturn by remember { mutableStateOf<FocusRequester?>(null) }
+    LaunchedEffect(returnFocusTick) {
+        if (returnFocusTick == 0) return@LaunchedEffect
+        withFrameNanos { }
+        runCatching { previewReturn?.requestFocus() }
+    }
     LaunchedEffect(picking) {
         if (picking != null || lastTile !in 1..Wallpapers.PER_APP_SLOTS) return@LaunchedEffect
         withFrameNanos { }
@@ -215,6 +225,9 @@ fun WallpaperSheet(
         // in, the dimming stops where it starts: the sheet is opaque.
         Box(
             Modifier.fillMaxSize().dismissOnTap(onDismiss).drawBehind {
+                // With clear panels (通透) the sheet is clear glass over Home's own wallpaper: Home
+                // above it is left undimmed so the one picture runs on across the sheet's edge.
+                if (AerialSettings.clearPanels) return@drawBehind
                 val h = if (settled) size.height - SheetCovers.toPx() else size.height
                 drawRect(Color.Black.copy(alpha = 0.25f), size = Size(size.width, h))
             },
@@ -231,19 +244,47 @@ fun WallpaperSheet(
                 // Glass made from the wallpaper itself, opaque: Home is not blurred behind
                 // this sheet, so the wallpaper above it stays sharp while you choose, and the
                 // app grid must not show through.
-                .liquidGlass(SheetCorner, bottomCorners = false)
+                .liquidGlass(SheetCorner, bottomCorners = false, seeThroughClear = true)
                 .padding(start = 40.dp, end = 32.dp, top = 24.dp),
         ) {
             val scroll = rememberScrollState()
             val scope = rememberCoroutineScope()
-            // How Home looks, in the order you see it: the picture behind everything, how Home
-            // is laid out over it, what replaces it when idle, then the weather and the PIN.
-            // Settings sit in tvOS-style grouped rows; each group's note follows the focused row.
-            Column(Modifier.weight(1f).fillMaxHeight().verticalScroll(scroll).latestBringIntoView(scroll)) {
-                BasicText(stringResource(R.string.wp_title), style = Type.LargeTitle)
+            // One page at a time: the sheet had grown to about seven screens of rows, so its
+            // groups sit under tabs instead of one long scroll (owner, 2026-12-26). The tabs are
+            // the top bar; the old large title is gone, as "Personalize" is what the sheet is.
+            var tab by remember { mutableStateOf(SheetTab.Wallpaper) }
+            // Only the sheet's first opening hands focus to the Aerial card; coming back to this
+            // tab from another keeps it on the tab, where the owner left it.
+            var firstWallpaper by remember { mutableStateOf(true) }
+            LaunchedEffect(tab) {
+                if (tab == SheetTab.Wallpaper) firstWallpaper = false
+                scroll.scrollTo(0)
+            }
+            Column(Modifier.weight(1f).fillMaxHeight()) {
+                Row(
+                    Modifier.fillMaxWidth().padding(bottom = 12.dp),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    SheetTab.entries.forEachIndexed { i, t ->
+                        TabChip(
+                            stringResource(t.label),
+                            on = tab == t,
+                            first = i == 0,
+                            last = i == SheetTab.entries.lastIndex,
+                            modifier = Modifier.weight(1f),
+                            focusRequester = tabFocus[i],
+                            onSelect = { tab = t },
+                        )
+                    }
+                }
+                // The rows scroll under the tabs, which stay put: the switch is always one Up away.
+            Column(Modifier.weight(1f).fillMaxWidth().verticalScroll(scroll).latestBringIntoView(scroll)) {
+                when (tab) {
+                SheetTab.Wallpaper -> {
+                WallpaperRows(takeFocus && firstWallpaper, tabFocus[SheetTab.Wallpaper.ordinal])
+                // Room between the wallpaper cards and the settings that follow them (the speed
+                // slider when an aerial film or video is chosen), owner 2026-12-27.
                 Spacer(Modifier.height(16.dp))
-                SectionTitle(R.string.wp_wallpaper)
-                WallpaperRows(takeFocus)
                 // The image-host wallpaper gets its own list: one host, or all of them in turn.
                 if (Wallpapers.selectedId == Wallpapers.WEBHOST)
                     WebHostGroup(
@@ -301,15 +342,17 @@ fun WallpaperSheet(
                         AerialSettings.photoMinutes, { AerialSettings.choosePhotoMinutes(it); Wallpapers.rotateIfDue() }, first = true,
                     )
                 }
-
-                Spacer(Modifier.height(6.dp))
-                SectionTitle(R.string.st_home_layout)
-                // What is on Home and where; then the clock; then how the remote feels.
+                Spacer(Modifier.height(24.dp))
+                }
+                // What is on Home and where. The clock and the feel of the remote follow on their
+                // own page: seven rows of layout are a page by themselves.
+                SheetTab.Home -> {
                 Group { note ->
                     Choices(
                         R.string.st_layout, stringResource(R.string.st_home_layout_hint), note,
                         listOf(true to R.string.st_home_one_row, false to R.string.st_home_standard),
                         AerialSettings.oneRowHome, AerialSettings::chooseOneRowHome, first = true,
+                        modifier = Modifier.focusProperties { up = tabFocus[SheetTab.Home.ordinal] },
                     )
                     // Two rows show the second row whole; only one row has a peek to hide.
                     if (AerialSettings.oneRowHome) Choices(
@@ -324,13 +367,32 @@ fun WallpaperSheet(
                     )
                     Choices(
                         R.string.st_plate, stringResource(R.string.st_plate_hint), note,
-                        listOf(true to R.string.st_plate_glass, false to R.string.st_plate_none),
-                        AerialSettings.homePlate, AerialSettings::chooseHomePlate,
+                        listOf(0 to R.string.st_plate_glass, 1 to R.string.plate_liquid, 2 to R.string.st_plate_none),
+                        if (!AerialSettings.homePlate) 2 else if (AerialSettings.clearPlate) 1 else 0,
+                        AerialSettings::choosePlateStyle,
                     )
                     Choices(
                         R.string.st_names, stringResource(R.string.st_names_hint), note,
                         listOf(false to R.string.st_names_focused, true to R.string.st_names_all),
                         AerialSettings.showAllNames, AerialSettings::chooseShowAllNames,
+                    )
+                    // The feel of the remote's focus sits with how Home looks, just above Hidden Apps.
+                    Choices(
+                        R.string.st_focus_style,
+                        stringResource(
+                            when (AerialSettings.focusStyle) {
+                                FocusStyle.HighContrast -> R.string.st_focus_high_hint
+                                FocusStyle.Standard -> R.string.st_focus_clear_hint
+                                FocusStyle.Plain -> R.string.st_focus_standard_hint
+                            },
+                        ),
+                        note,
+                        listOf(
+                            FocusStyle.Plain to R.string.st_focus_standard,
+                            FocusStyle.Standard to R.string.st_focus_clear,
+                            FocusStyle.HighContrast to R.string.st_focus_high,
+                        ),
+                        AerialSettings.focusStyle, AerialSettings::chooseFocusStyle,
                     )
                     // Apps taken off Home are kept with the rest of how Home looks.
                     SettingRow(R.string.st_hidden_apps, stringResource(R.string.st_hidden_apps_hint), note) {
@@ -346,6 +408,7 @@ fun WallpaperSheet(
                         AerialSettings.homeLocked, onHomeLock,
                     )
                 }
+                // The clock sits on Home, so it lives with the layout.
                 Spacer(Modifier.height(10.dp))
                 Group { note ->
                     Choices(
@@ -363,50 +426,40 @@ fun WallpaperSheet(
                         listOf(ClockHours.System to R.string.st_clock_hours_system, ClockHours.H24 to R.string.st_clock_hours_24, ClockHours.H12 to R.string.st_clock_hours_12),
                         AerialSettings.clockHours, AerialSettings::chooseClockHours,
                     )
+                    // Two choices: the city and Off. The city named on the phone wins; otherwise
+                    // the one located from the network is shown. Picking the city turns weather on.
+                    val city = Weather.place?.takeIf { it.isNotBlank() }
+                        ?: stringResource(R.string.wp_weather_current)
                     Choices(
                         R.string.wp_weather, null, note,
-                        listOf(true to R.string.st_on, false to R.string.st_off),
+                        listOf(true to city, false to stringResource(R.string.st_off)),
                         AerialSettings.showWeather, AerialSettings::chooseShowWeather,
                     )
                 }
-                Spacer(Modifier.height(10.dp))
-                Group { note ->
-                    Choices(
-                        R.string.st_focus_style,
-                        stringResource(if (AerialSettings.focusStyle == FocusStyle.HighContrast) R.string.st_focus_high_hint else R.string.st_focus_standard_hint),
-                        note,
-                        listOf(FocusStyle.HighContrast to R.string.st_focus_high, FocusStyle.Standard to R.string.st_focus_standard),
-                        AerialSettings.focusStyle, AerialSettings::chooseFocusStyle, first = true,
-                    )
-                    Choices(
-                        R.string.st_sounds,
-                        stringResource(if (AerialSettings.uiSounds == UiSounds.Tv) R.string.st_sounds_tv_hint else R.string.st_sounds_hint),
-                        note,
-                        listOf(UiSounds.Tv to R.string.st_sounds_tv, UiSounds.Aerial to R.string.st_sounds_aerial, UiSounds.Off to R.string.st_off),
-                        AerialSettings.uiSounds, { AerialSettings.chooseUiSounds(it); Sounds.prepare() },
-                    )
-                    Choices(
-                        R.string.st_effects,
-                        stringResource(
-                            if (AerialSettings.effects == Effects.Auto && AerialSettings.lowEnd) R.string.st_effects_auto_lite_hint
-                            else R.string.st_effects_hint,
-                        ),
-                        note,
-                        listOf(Effects.Auto to R.string.st_effects_auto, Effects.Full to R.string.st_effects_full, Effects.Lite to R.string.st_effects_lite),
-                        AerialSettings.effects, AerialSettings::chooseEffects,
-                    )
+                Spacer(Modifier.height(24.dp))
                 }
-
-                Spacer(Modifier.height(22.dp))
-                SectionTitle(R.string.wp_screensaver)
+                SheetTab.Saver -> {
                 Group { note ->
-                    ScreensaverKind(note, onStartScreensaver)
+                    ScreensaverKind(
+                        onStartScreensaver,
+                        tabFocus[SheetTab.Saver.ordinal],
+                        onPreviewHint = { previewHint = it },
+                        onPreviewFocus = { previewReturn = it },
+                    )
+                    // The film sources and refresh interval are shared by the wallpaper and the
+                    // screensaver, so both menus offer them.
+                    if (Wallpapers.screensaver == ScreensaverMode.Emby) {
+                        EmbySourcesRow(embyRev, note, { embyRev++ }, wallpaper = false)
+                        EmbyRefreshRow(embyRev, note, { embyRev++ }, wallpaper = false)
+                    }
                     // The host screensaver gets the same list as the wallpaper, kept separately.
-                    if (Wallpapers.screensaver == ScreensaverMode.Webhost)
+                    if (Wallpapers.screensaver == ScreensaverMode.Webhost) {
                         WebHostChips(
                             wallpaper = false, note = note, first = false, rev = hostRev,
                             onPicked = { hostRev++ },
                         )
+                        WebHostRefreshRow(hostRev, note, { hostRev++ }, wallpaper = false)
+                    }
                     if (Wallpapers.screensaver == ScreensaverMode.FlipClock) Choices(
                         R.string.ss_seconds, stringResource(R.string.ss_seconds_hint), note,
                         listOf(true to R.string.st_on, false to R.string.st_off),
@@ -483,7 +536,7 @@ fun WallpaperSheet(
                                 delay == 0L -> stringResource(R.string.ss_delay_system_off)
                                 else -> stringResource(R.string.ss_delay_system_minutes, ((delay + 30_000) / 60_000).coerceAtLeast(1).toInt())
                             },
-                            style = Type.Body.copy(color = Palette.SecondaryLabel),
+                            style = Type.Body.copy(color = panelText(Palette.SecondaryLabel)),
                             modifier = Modifier.padding(end = 8.dp),
                         )
                     } else Choices(
@@ -507,38 +560,37 @@ fun WallpaperSheet(
                         AerialSettings.backStartsScreensaver, AerialSettings::chooseBackStartsScreensaver,
                     )
                 }
-
-                Spacer(Modifier.height(22.dp))
-                SectionTitle(R.string.wp_weather)
-                Group(stringResource(if (Weather.chosen) R.string.wp_weather_chosen else R.string.wp_weather_guessed)) { note ->
-                    SettingRow(R.string.wp_weather_city, null, note, first = true) { WeatherValue() }
+                Spacer(Modifier.height(24.dp))
                 }
-
-                // One row says what it is; a title over it would only repeat it.
+                SheetTab.System -> {
+                // Key sounds and panel effect, above Home Guard.
+                Group { note ->
+                    Choices(
+                        R.string.st_sounds,
+                        stringResource(if (AerialSettings.uiSounds == UiSounds.Tv) R.string.st_sounds_tv_hint else R.string.st_sounds_hint),
+                        note,
+                        listOf(UiSounds.Tv to R.string.st_sounds_tv, UiSounds.Aerial to R.string.st_sounds_aerial, UiSounds.Off to R.string.st_off),
+                        AerialSettings.uiSounds, { AerialSettings.chooseUiSounds(it); Sounds.prepare() },
+                        first = true,
+                        modifier = Modifier.focusProperties { up = tabFocus[SheetTab.System.ordinal] },
+                    )
+                    Choices(
+                        R.string.st_effects,
+                        stringResource(
+                            if (AerialSettings.effects == Effects.Auto && AerialSettings.lowEnd) R.string.st_effects_auto_lite_hint
+                            else R.string.st_effects_hint,
+                        ),
+                        note,
+                        listOf(
+                            Effects.Auto to R.string.st_effects_auto,
+                            Effects.Full to R.string.st_effects_full,
+                            Effects.Clear to R.string.st_effects_clear,
+                            Effects.Lite to R.string.st_effects_lite,
+                        ),
+                        AerialSettings.effects, AerialSettings::chooseEffects,
+                    )
+                }
                 Spacer(Modifier.height(10.dp))
-                // No explicit scrolling here on focus, unlike before: the Group's own responder
-                // already brings the whole group in, note included, and an extra request of our
-                // own only fought it — to the sheet's absolute bottom once (the row then hidden
-                // above whenever anything followed the group), and to the sheet's top with a
-                // 1 dp anchor (2026-11-04). Every other group scrolls right without one.
-                Group(stringResource(R.string.st_pin_hint)) { note ->
-                    SettingRow(R.string.st_pin, null, note, first = true) {
-                        PinChoice(onPin)
-                    }
-                    SettingRow(R.string.st_kids, stringResource(R.string.st_kids_hint), note) {
-                        ActionChip(
-                            when {
-                                !Restricted.enabled -> stringResource(R.string.st_off)
-                                Restricted.kind == RestrictedKind.Kids -> stringResource(R.string.kids_kind_kids)
-                                else -> stringResource(R.string.kids_kind_elders)
-                            },
-                            Glyph.ChevronRight,
-                            onKids,
-                        )
-                    }
-                }
-                Spacer(Modifier.height(22.dp))
-                SectionTitle(R.string.st_tv_system)
                 Group { note ->
                     // Both were only reachable over ADB once this build owned Home (the Setup page
                     // shows when it does not): the owner asked for them back, on the TV.
@@ -586,6 +638,36 @@ fun WallpaperSheet(
                     )
                 }
                 Spacer(Modifier.height(24.dp))
+                }
+                SheetTab.Parental -> {
+                // No explicit scrolling here on focus, unlike before: the Group's own responder
+                // already brings the whole group in, note included, and an extra request of our
+                // own only fought it — to the sheet's absolute bottom once (the row then hidden
+                // above whenever anything followed the group), and to the sheet's top with a
+                // 1 dp anchor (2026-11-04). Every other group scrolls right without one.
+                Group(stringResource(R.string.st_pin_hint)) { note ->
+                    SettingRow(
+                        R.string.st_pin, null, note, first = true,
+                        modifier = Modifier.focusProperties { up = tabFocus[SheetTab.Parental.ordinal] },
+                    ) {
+                        PinChoice(onPin)
+                    }
+                    SettingRow(R.string.st_kids, stringResource(R.string.st_kids_hint), note) {
+                        ActionChip(
+                            when {
+                                !Restricted.enabled -> stringResource(R.string.st_off)
+                                Restricted.kind == RestrictedKind.Kids -> stringResource(R.string.kids_kind_kids)
+                                else -> stringResource(R.string.kids_kind_elders)
+                            },
+                            Glyph.ChevronRight,
+                            onKids,
+                        )
+                    }
+                }
+                Spacer(Modifier.height(24.dp))
+                }
+                }
+            }
             }
             Spacer(Modifier.width(28.dp))
             PhoneCard(phoneUrl, qr)
@@ -605,6 +687,18 @@ fun WallpaperSheet(
         ) {
             sheet(true)
         }
+    }
+
+    // One-time hint, like the film dots' swap tip: long-press OK on a screensaver type previews it.
+    previewHint?.let { back ->
+        SwapHint(
+            text = stringResource(R.string.ss_preview_hint),
+            onAck = {
+                Wallpapers.saverPreviewHintAck()
+                previewHint = null
+                runCatching { back.requestFocus() }
+            },
+        )
     }
 
     // Over the sheet: the pictures one of the first tiles may take.
@@ -640,7 +734,7 @@ fun WallpaperSheet(
  * choice. The focused card's note is under the row, as under a group of settings.
  */
 @Composable
-private fun WallpaperRows(takeFocus: Boolean) {
+private fun WallpaperRows(takeFocus: Boolean, upTab: FocusRequester) {
     val items = Wallpapers.items
     val selected = Wallpapers.selectedId
     val first = remember { FocusRequester() }
@@ -681,7 +775,6 @@ private fun WallpaperRows(takeFocus: Boolean) {
             addAll(items.filter { it.kind == WallpaperKind.Source })
         }
     }
-    var note by remember { mutableStateOf<String?>(null) }
     // A row clips to its bounds, and the focused card grows by 8%: room on the left for that,
     // with the row moved back by as much so the cards still line up with the titles.
     LazyRow(
@@ -694,34 +787,18 @@ private fun WallpaperRows(takeFocus: Boolean) {
             }
         },
         horizontalArrangement = Arrangement.spacedBy(18.dp),
-        contentPadding = PaddingValues(start = 14.dp, end = 24.dp, top = 6.dp, bottom = 4.dp),
+        contentPadding = PaddingValues(start = 10.dp, end = 24.dp, top = 6.dp, bottom = 4.dp),
     ) {
         items(list, key = { it.id }) { wp ->
-            val hint = wallpaperNote(wp)
-            WallpaperCard(wp, if (wp === list.first()) first else null, onFocused = { note = hint }, holdUp = true)
+            // Up from any card in this first row returns to the active tab, not a neighbouring
+            // one chosen by the default horizontal focus search (owner, 2026-12-27).
+            val firstItem = wp === list.first()
+            WallpaperCard(
+                wp, if (firstItem) first else null,
+                modifier = Modifier.focusProperties { up = upTab },
+            )
         }
     }
-    Box(Modifier.height(42.dp).padding(start = 4.dp, top = 8.dp)) {
-        note?.let { BasicText(it, style = Type.Caption.copy(color = Palette.TertiaryLabel), maxLines = 2, overflow = TextOverflow.Ellipsis) }
-    }
-}
-
-/** What a wallpaper card is, for the note under the row; null where its picture says it all. */
-@Composable
-private fun wallpaperNote(wp: Wallpaper): String? = when {
-    wp.kind == WallpaperKind.Live -> stringResource(R.string.wp_live)
-    wp.id == Wallpapers.VIDEOS -> stringResource(R.string.wp_videos_note)
-    wp.kind == WallpaperKind.Video -> stringResource(R.string.wp_video_note)
-    wp.kind == WallpaperKind.Source -> stringResource(R.string.wp_source_note)
-    wp.id == Wallpapers.LATEST_DAILY -> stringResource(R.string.wp_daily_note)
-    wp.id == Wallpapers.ROTATE_PHOTOS -> stringResource(R.string.wp_photos_rotate_note)
-    wp.kind == WallpaperKind.Photo -> stringResource(R.string.wp_photo_note)
-    wp.kind == WallpaperKind.Auto -> stringResource(R.string.wp_auto_note)
-    wp.kind == WallpaperKind.Webhost -> stringResource(R.string.wp_webhost_note)
-    wp.kind == WallpaperKind.Emby -> stringResource(R.string.wp_emby_note)
-    wp.id == Wallpapers.PER_APP -> stringResource(R.string.wp_per_app_hint)
-    wp.kind == WallpaperKind.Daily -> wp.caption
-    else -> null
 }
 
 private val CardCorner = 12.dp
@@ -730,9 +807,10 @@ private val CardCorner = 12.dp
 private fun WallpaperCard(
     wp: Wallpaper,
     focusRequester: FocusRequester?,
-    onFocused: () -> Unit,
+    onFocused: () -> Unit = {},
     selected: Boolean = Wallpapers.selectedId == wp.id,
     holdUp: Boolean = false,
+    modifier: Modifier = Modifier,
     onClick: () -> Unit = { Wallpapers.select(wp.id) },
 ) {
     // A moving wallpaper's card is made again when the frame it stopped on changes, also while the
@@ -749,7 +827,7 @@ private fun WallpaperCard(
             Wallpapers.thumbnail(wp.id)?.let { smoothCut(it, cardW, cardH, corner).asImageBitmap() }
         }
     }
-    Pressable(onClick = onClick, focusRequester = focusRequester, focusedScale = 1.08f, onKey = { e -> holdTop(e, holdUp) }) { state ->
+    Pressable(onClick = onClick, modifier = modifier, focusRequester = focusRequester, focusedScale = 1.08f, onKey = { e -> holdTop(e, holdUp) }) { state ->
         LaunchedEffect(state.focused) { if (state.focused) onFocused() }
         Column(Modifier.width(168.dp)) {
             Box(
@@ -790,7 +868,7 @@ private fun WallpaperCard(
             Spacer(Modifier.height(6.dp))
             BasicText(
                 wp.title, maxLines = 1, overflow = TextOverflow.Ellipsis,
-                style = Type.Caption.copy(color = if (state.focused) Palette.Label else Palette.SecondaryLabel),
+                style = Type.Caption.copy(color = if (state.focused) Palette.Label else panelText(Palette.SecondaryLabel)),
             )
         }
     }
@@ -822,7 +900,26 @@ private fun WebHostGroup(
 ) {
     Group(stringResource(R.string.wh_pick_hint)) { note ->
         WebHostChips(wallpaper, note, first = true, rev, onPicked)
+        WebHostRefreshRow(rev, note, onPicked, wallpaper = wallpaper)
     }
+}
+
+/** How often the image host's wallpaper or screensaver takes a new picture. */
+@Composable
+private fun WebHostRefreshRow(
+    rev: Int, note: (String?) -> Unit, onPicked: () -> Unit,
+    wallpaper: Boolean, first: Boolean = false,
+) {
+    Choices(
+        R.string.wp_emby_refresh, stringResource(R.string.wh_refresh_hint), note,
+        Wallpapers.WEBHOST_REFRESH_CHOICES.map { it to stringResource(R.string.wp_emby_seconds, it) },
+        remember(rev) { Wallpapers.webHostRefreshSeconds(wallpaper) },
+        { value ->
+            Wallpapers.setWebHostRefreshSeconds(value, wallpaper)
+            onPicked()
+        },
+        first = first,
+    )
 }
 
 /**
@@ -903,6 +1000,8 @@ private fun EmbyCarouselGroup(rev: Int, onPicked: () -> Unit, onPlayer: (String)
         val full = remember(rev) { Emby.fullBackground() }
         val dim = remember(rev) { Emby.showDim() }
         val trailer = remember(rev) { Emby.autoTrailer() }
+        EmbySourcesRow(rev, note, onPicked, wallpaper = true, first = true)
+        EmbyRefreshRow(rev, note, onPicked, wallpaper = true)
         Choices(
             R.string.wp_emby_carousel, hint, note,
             listOf("fanart" to R.string.wp_emby_art, "thumb" to R.string.wp_emby_thumb),
@@ -913,7 +1012,6 @@ private fun EmbyCarouselGroup(rev: Int, onPicked: () -> Unit, onPlayer: (String)
                     onPicked()
                 }
             },
-            first = true,
         )
         Choices(
             R.string.wp_emby_name, stringResource(R.string.wp_emby_name_hint), note,
@@ -990,6 +1088,68 @@ private fun EmbyCarouselGroup(rev: Int, onPicked: () -> Unit, onPlayer: (String)
 }
 
 /**
+ * Film sources for both the wallpaper and the screensaver: TMDB Trending plus every added Emby
+ * library, any number ticked at once. Shares the enabled set with the phone page, so a change
+ * here is reflected there too. Any source can be unticked, including the last (the owner, 2026-12-23).
+ */
+@Composable
+private fun EmbySourcesRow(
+    rev: Int, note: (String?) -> Unit, onPicked: () -> Unit,
+    wallpaper: Boolean, first: Boolean = false,
+) {
+    // Preferences are not Compose state: key the reads on [rev] so a pick redraws the ticks.
+    val sources = remember(rev) { Emby.all() }
+    val active = remember(rev) { Emby.activeIds(wallpaper) }
+    val hint = stringResource(R.string.wp_emby_sources_hint)
+    SettingRow(R.string.wp_emby_sources, hint, note, first) {
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(10.dp),
+        ) {
+            Spacer(Modifier.width(8.dp))
+            sources.forEachIndexed { i, c ->
+                val label = if (c.kind == Emby.KIND_TMDB) stringResource(R.string.wp_emby_source_tmdb)
+                            else c.name.ifBlank { c.base }.take(24)
+                Chip(
+                    label,
+                    on = c.id in active,
+                    onFocused = { note(hint) },
+                    holdLeft = i == 0,
+                    holdRight = i == sources.lastIndex,
+                ) {
+                    val chosen = Emby.activeIds(wallpaper)
+                    val on = c.id in chosen
+                    if (Emby.setActive(c.id, !on, wallpaper)) {
+                        Wallpapers.embyChanged(clearPicture = true)
+                        onPicked()
+                    }
+                }
+            }
+            Spacer(Modifier.width(8.dp))
+        }
+    }
+}
+
+/** How often the film turns, shared by the wallpaper and the Emby screensaver. */
+@Composable
+private fun EmbyRefreshRow(
+    rev: Int, note: (String?) -> Unit, onPicked: () -> Unit,
+    wallpaper: Boolean, first: Boolean = false,
+) {
+    val sec = remember(rev) { Emby.refreshSeconds(wallpaper) }
+    Choices(
+        R.string.wp_emby_refresh, stringResource(R.string.wp_emby_refresh_hint), note,
+        Emby.REFRESH_CHOICES.map { it to stringResource(R.string.wp_emby_seconds, it) },
+        sec,
+        { value ->
+            Emby.setRefreshSeconds(value, wallpaper)
+            onPicked()
+        },
+        first = first,
+    )
+}
+
+/**
  * The list of players that can take a film in [mode], over the sheet. Auto comes first for Emby
  * links: it forces no package and lets every Emby app have a turn. Picking one closes the sheet.
  */
@@ -1018,7 +1178,8 @@ private fun PlayerPicker(mode: String, onDismiss: () -> Unit, onPicked: () -> Un
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.6f))
             .dismissOnTap(onDismiss)
-            .consumeTaps(),
+            .consumeTaps()
+            .pickerKeys(),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -1031,16 +1192,11 @@ private fun PlayerPicker(mode: String, onDismiss: () -> Unit, onPicked: () -> Un
                 stringResource(if (emby) R.string.wp_emby_player_emby else R.string.wp_emby_player_stream),
                 style = Type.Headline,
             )
-            Spacer(Modifier.height(4.dp))
-            BasicText(
-                stringResource(if (emby) R.string.wp_emby_player_emby_hint else R.string.wp_emby_player_stream_hint),
-                style = Type.Caption.copy(color = Palette.TertiaryLabel),
-            )
             Spacer(Modifier.height(12.dp))
             if (players.isEmpty() && !emby) {
                 BasicText(
                     stringResource(R.string.wp_emby_player_stream_none),
-                    style = Type.Body.copy(color = Palette.SecondaryLabel),
+                    style = Type.Body.copy(color = panelText(Palette.SecondaryLabel)),
                 )
             }
             Row(
@@ -1083,56 +1239,83 @@ private fun PlayerPicker(mode: String, onDismiss: () -> Unit, onPicked: () -> Un
     }
 }
 
+/**
+ * The sheet's pages, in the order Home is set up: its picture, its layout, the screensaver, the
+ * system (including how Home feels), then parental controls. Split when the single scroll had
+ * grown to about seven screens (owner, 2026-12-26).
+ */
+private enum class SheetTab(val label: Int) {
+    Wallpaper(R.string.wp_wallpaper),
+    Home(R.string.st_home_layout),
+    Saver(R.string.wp_screensaver),
+    System(R.string.st_tv_system),
+    Parental(R.string.st_parental_controls),
+}
+
+/** A page tab: a pill like a chip but without its tick — the lit one is the page on screen. */
 @Composable
-private fun SectionTitle(title: Int) {
-    BasicText(stringResource(title), style = Type.Headline, modifier = Modifier.padding(start = 4.dp))
-    Spacer(Modifier.height(10.dp))
+private fun TabChip(
+    label: String,
+    on: Boolean,
+    first: Boolean,
+    last: Boolean,
+    modifier: Modifier = Modifier,
+    focusRequester: FocusRequester? = null,
+    onSelect: () -> Unit,
+) {
+    Pressable(
+        onClick = onSelect,
+        modifier = modifier,
+        focusRequester = focusRequester,
+        // No growth: the first and last chips stay flush with the cards below (owner, 2026-12-27).
+        focusedScale = 1f,
+        onKey = { e -> holdEdge(e, first, last) },
+    ) { state ->
+        // Focusing a tab switches the page at once; the white fill stays on the active tab after
+        // focus moves down into the menu so it is distinct from the other four (owner, 2026-12-27).
+        LaunchedEffect(state.focused) { if (state.focused) onSelect() }
+        val bg by animateColorAsState(
+            if (state.focused || on) Palette.Focus else Palette.Fill,
+            tween(140, easing = Motion.EaseOut), label = "tab-bg",
+        )
+        val fg = if (state.focused || on) Palette.OnFocus else Palette.Label
+        Row(
+            Modifier.fillMaxWidth().height(40.dp).clip(RoundedCornerShape(50)).drawBehind { drawRect(bg) }.padding(horizontal = 12.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center,
+        ) {
+            BasicText(label, style = Type.Body.copy(color = fg), maxLines = 1, softWrap = false)
+        }
+    }
 }
 
 /**
- * A card of setting rows, as in tvOS Settings, with one note under it: the focused row's, or
- * [note] when the row has none or focus is elsewhere. The note keeps two lines of room so the
- * sheet does not shift as focus moves.
+ * A card of setting rows, as in tvOS Settings. Descriptions under the rows are gone (owner,
+ * 2026-12-27): the sheet stays compact and only the setting names and controls are shown.
  */
 @Composable
 private fun Group(note: String? = null, rows: @Composable ColumnScope.(note: (String?) -> Unit) -> Unit) {
-    var focusedNote by remember { mutableStateOf<String?>(null) }
-    var inside by remember { mutableStateOf(false) }
-    var height by remember { mutableStateOf(0f) }
-    // A focused row asks the sheet to show it from its top down to the group's note: the
-    // screensaver's group sits at the sheet's bottom, and showing the row alone (on TV, Compose
-    // keeps a focused row about a third down) left the quality's note below the screen. One
-    // request, so the sheet scrolls once; a second scroll after the focus's own made the sheet
-    // jump back and forth on every press (TCL MT5879).
-    val withNote = remember {
-        @OptIn(ExperimentalFoundationApi::class)
-        object : BringIntoViewResponder {
-            override fun calculateRectForParent(localRect: Rect) =
-                Rect(localRect.left, localRect.top, localRect.right, maxOf(localRect.bottom, height))
-            override suspend fun bringChildIntoView(localRect: () -> Rect?) {}
-        }
-    }
-    @OptIn(ExperimentalFoundationApi::class)
-    Column(Modifier.fillMaxWidth().onSizeChanged { height = it.height.toFloat() }.bringIntoViewResponder(withNote)) {
+    // No BringIntoViewResponder here: stretching a row's request down to the whole group made the
+    // sheet scroll by one row, three rows or a sliver depending on where in the group the focus
+    // sat (owner, 2026-12-23). latestBringIntoView keeps a fixed bottom margin.
+    Column(Modifier.fillMaxWidth()) {
         Column(
             Modifier
                 .fillMaxWidth()
-                .smoothBackground(Color.White.copy(alpha = 0.05f), 16.dp)
-                .onFocusChanged { inside = it.hasFocus },
-        ) { rows { focusedNote = it } }
-        Box(Modifier.height(38.dp).padding(start = 16.dp, top = 7.dp)) {
-            (if (inside) focusedNote ?: note else note)?.let {
-                BasicText(it, style = Type.Caption.copy(color = Palette.TertiaryLabel), maxLines = 2, overflow = TextOverflow.Ellipsis)
-            }
-        }
+                .smoothBackground(Color.White.copy(alpha = 0.05f), 16.dp),
+        ) { rows { } }
     }
 }
 
 /** One row: the setting's name on the left, its control on the right, a hairline above all but the first. */
 @Composable
-private fun SettingRow(label: Int, hint: String?, note: (String?) -> Unit, first: Boolean = false, control: @Composable () -> Unit) {    if (!first) Box(Modifier.padding(start = 18.dp).fillMaxWidth().height(1.dp).background(Palette.Hairline))
+private fun SettingRow(
+    label: Int, hint: String?, note: (String?) -> Unit, first: Boolean = false,
+    modifier: Modifier = Modifier, control: @Composable () -> Unit,
+) {
+    if (!first) Box(Modifier.padding(start = 18.dp).fillMaxWidth().height(1.dp).background(Palette.Hairline))
     Row(
-        Modifier
+        modifier
             .fillMaxWidth()
             .height(58.dp)
             .padding(start = 18.dp, end = 10.dp)
@@ -1154,8 +1337,9 @@ private fun <T> Choices(
     current: T,
     choose: (T) -> Unit,
     first: Boolean = false,
+    modifier: Modifier = Modifier,
 ) {
-    SettingRow(label, hint, note, first) {
+    SettingRow(label, hint, note, first, modifier) {
         Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
             options.forEachIndexed { i, (value, text) ->
                 Chip(
@@ -1253,31 +1437,6 @@ private fun PinChoice(onPin: (on: Boolean) -> Unit, onFocused: (() -> Unit)? = n
     }
 }
 
-/** Where the weather is for and what it is now. The city is set on the phone page. */
-@Composable
-private fun WeatherValue() {
-    val w = Weather.now
-    val place = Weather.place
-    val kind = w?.let {
-        stringResource(
-            when (it.kind) {
-                WeatherKind.Clear -> R.string.wx_clear
-                WeatherKind.PartlyCloudy -> R.string.wx_partly_cloudy
-                WeatherKind.Cloudy -> R.string.wx_cloudy
-                WeatherKind.Fog -> R.string.wx_fog
-                WeatherKind.Rain -> R.string.wx_rain
-                WeatherKind.Snow -> R.string.wx_snow
-                WeatherKind.Thunder -> R.string.wx_thunder
-            },
-        )
-    }
-    BasicText(
-        if (w != null) listOfNotNull(place, stringResource(R.string.weather_temperature, w.celsius) + " $kind").joinToString(" · ") else stringResource(R.string.wp_weather_none),
-        style = Type.Body.copy(color = Palette.SecondaryLabel),
-        modifier = Modifier.padding(end = 8.dp),
-    )
-}
-
 /**
  * A chip at a row's edge keeps the key that points out of that row: without this, Compose's focus
  * search finds no neighbour in the direction and jumps to a chip on another row (the owner,
@@ -1312,12 +1471,15 @@ private fun holdTop(e: KeyEvent, hold: Boolean): Boolean {
 private fun Chip(
     label: String, on: Boolean, onFocused: (() -> Unit)? = null, pad: Dp = 20.dp,
     holdLeft: Boolean = false, holdRight: Boolean = false,
-    focusRequester: FocusRequester? = null, onClick: () -> Unit,
+    focusRequester: FocusRequester? = null, onLongClick: (() -> Unit)? = null,
+    modifier: Modifier = Modifier, onClick: () -> Unit,
 ) {
     Pressable(
         onClick = onClick,
+        modifier = modifier,
         focusRequester = focusRequester,
         focusedScale = 1.06f,
+        onLongClick = onLongClick,
         onKey = { e -> holdEdge(e, holdLeft, holdRight) },
     ) { state ->
         if (onFocused != null) LaunchedEffect(state.focused) { if (state.focused) onFocused() }
@@ -1382,7 +1544,12 @@ private fun ActionChip(
 
 /** The kinds of screensaver, one row of chips: the labels are kept short so all seven fit. */
 @Composable
-private fun ScreensaverKind(note: (String?) -> Unit, onStart: () -> Unit) {
+private fun ScreensaverKind(
+    onStart: () -> Unit,
+    upTab: FocusRequester,
+    onPreviewHint: (FocusRequester) -> Unit,
+    onPreviewFocus: (FocusRequester) -> Unit,
+) {
     val kinds = listOf(
         ScreensaverMode.FlipClock to R.string.ss_flipclock,
         ScreensaverMode.Aerial to R.string.ss_aerial,
@@ -1392,58 +1559,37 @@ private fun ScreensaverKind(note: (String?) -> Unit, onStart: () -> Unit) {
         ScreensaverMode.Emby to R.string.ss_emby,
         ScreensaverMode.System to R.string.ss_system,
     )
-    // Read here, in composition: the chips call note() from their own callbacks.
-    val hint = when {
-        Wallpapers.screensaver == ScreensaverMode.Videos -> R.string.ss_videos_hint
-        Wallpapers.screensaver == ScreensaverMode.System -> R.string.ss_system_hint
-        Wallpapers.screensaver == ScreensaverMode.FlipClock -> R.string.ss_flipclock_hint
-        Wallpapers.screensaver == ScreensaverMode.Webhost -> R.string.ss_webhost_hint
-        Wallpapers.screensaver == ScreensaverMode.Emby -> R.string.ss_emby_hint
-        Wallpapers.screensaverFollows -> R.string.ss_follow_hint
-        AerialSettings.backStartsScreensaver -> R.string.ss_back_hint
-        else -> null
-    }
-    val hintText = hint?.let { stringResource(it) }
-    Column(
-        Modifier.fillMaxWidth()
-            .onFocusChanged { if (it.hasFocus) note(hintText) }
-            .padding(start = 12.dp, end = 4.dp, top = 12.dp, bottom = 12.dp),
-    ) {
-        BasicText(stringResource(R.string.ss_kind), style = Type.Body)
-        Spacer(Modifier.height(10.dp))
-        // Tighter gaps than the other rows: eight chips have to fit on the one.
-        Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+    val focus = remember { Array(kinds.size) { FocusRequester() } }
+    SettingRow(R.string.ss_kind, null, note = {}, first = true) {
+        // Tighter gaps than the other rows: seven chips have to fit beside the title.
+        Row(
+            Modifier.horizontalScroll(rememberScrollState()),
+            horizontalArrangement = Arrangement.spacedBy(6.dp),
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Spacer(Modifier.width(6.dp))
             kinds.forEachIndexed { i, (mode, label) ->
                 Chip(
                     stringResource(label),
                     on = Wallpapers.screensaver == mode,
-                    onFocused = { note(hintText) },
-                    pad = 14.dp,
+                    onFocused = {
+                        if (Wallpapers.saverPreviewHintNeeded()) onPreviewHint(focus[i])
+                    },
+                    pad = 12.dp,
                     holdLeft = i == 0,
+                    holdRight = i == kinds.lastIndex,
+                    focusRequester = focus[i],
+                    // Long press OK previews the focused kind, without needing a separate button.
+                    onLongClick = {
+                        if (Wallpapers.screensaver != mode) Wallpapers.chooseScreensaver(mode)
+                        onPreviewFocus(focus[i])
+                        onStart()
+                    },
+                    // Up from any type chip returns to the Screensaver tab, not a neighbour.
+                    modifier = Modifier.focusProperties { up = upTab },
                 ) { Wallpapers.chooseScreensaver(mode) }
             }
-            // The action that tries the chosen one, at the end of the row.
-            StartChip(onStart)
-        }
-    }
-}
-
-/** Starts the screensaver now, to see what it looks like. */
-@Composable
-private fun StartChip(onStart: () -> Unit) {
-    Pressable(onClick = onStart, focusedScale = 1.06f, onKey = { e -> holdEdge(e, false, true) }) { state ->
-        val bg by animateColorAsState(if (state.focused) Palette.Focus else Palette.FillStrong, tween(140, easing = Motion.EaseOut), label = "ss-start")
-        val fg = if (state.focused) Palette.OnFocus else Palette.Label
-        Row(
-            Modifier.clip(RoundedCornerShape(50)).drawBehind { drawRect(bg) }.height(40.dp).padding(horizontal = 16.dp),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp),
-        ) {
-            GlyphIcon(Glyph.Play, fg, 14.dp)
-            BasicText(
-                stringResource(R.string.ss_start), style = Type.Body.copy(color = fg),
-                maxLines = 1, softWrap = false,
-            )
+            Spacer(Modifier.width(6.dp))
         }
     }
 }
@@ -1466,17 +1612,18 @@ private fun PhoneCard(url: String?, qr: ImageBitmap?) {
         Spacer(Modifier.height(4.dp))
         BasicText(
             stringResource(if (url != null) R.string.wp_phone_body else R.string.wp_phone_offline),
-            style = Type.Caption.copy(textAlign = androidx.compose.ui.text.style.TextAlign.Center),
+            style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel), textAlign = androidx.compose.ui.text.style.TextAlign.Center),
         )
         if (url != null) {
             Spacer(Modifier.height(6.dp))
             // The whole fixed address, to type into a computer's browser.
-            BasicText(url.removePrefix("http://"), style = Type.Caption.copy(color = Palette.SecondaryLabel))
+            BasicText(url.removePrefix("http://"), style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)))
         }
     }
 }
 
-private val SheetHeight = 360.dp
+/** The sheet's top edge sits just below the large clock's digits, with a small breathing gap. */
+val SheetHeight = 340.dp
 private val SheetCorner = 30.dp
 
 /** "Each App": one of Home's first tiles, by its place, with the picture it has now. */
@@ -1574,7 +1721,8 @@ private fun PerAppPicker(
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.6f))
             .dismissOnTap(onDismiss)
-            .consumeTaps(),
+            .consumeTaps()
+            .pickerKeys(),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -1583,14 +1731,12 @@ private fun PerAppPicker(
                 .liquidGlass(24.dp)
                 .padding(horizontal = 26.dp, vertical = 20.dp),
         ) {
-            BasicText(stringResource(R.string.wp_per_app_title, slot), style = Type.Headline)
-            Spacer(Modifier.height(2.dp))
             // Which app sits in that tile just now: the picture stays with the tile, not the app.
-            BasicText(label, style = Type.Caption.copy(color = Palette.SecondaryLabel), maxLines = 1, overflow = TextOverflow.Ellipsis)
-            Spacer(Modifier.height(4.dp))
             BasicText(
-                stringResource(R.string.wp_per_app_pick_hint),
-                style = Type.Caption.copy(color = Palette.TertiaryLabel),
+                stringResource(R.string.wp_per_app_title, slot, label),
+                style = Type.Headline,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
             )
             Spacer(Modifier.height(12.dp))
             LazyRow(
@@ -1629,7 +1775,8 @@ private fun SaverVideoPicker(onDismiss: () -> Unit) {
             .fillMaxSize()
             .background(Color.Black.copy(alpha = 0.6f))
             .dismissOnTap(onDismiss)
-            .consumeTaps(),
+            .consumeTaps()
+            .pickerKeys(),
         contentAlignment = Alignment.Center,
     ) {
         Column(
@@ -1639,11 +1786,6 @@ private fun SaverVideoPicker(onDismiss: () -> Unit) {
                 .padding(horizontal = 26.dp, vertical = 20.dp),
         ) {
             BasicText(stringResource(R.string.ss_saver_video), style = Type.Headline)
-            Spacer(Modifier.height(4.dp))
-            BasicText(
-                stringResource(R.string.ss_saver_video_hint),
-                style = Type.Caption.copy(color = Palette.TertiaryLabel),
-            )
             Spacer(Modifier.height(12.dp))
             LazyRow(
                 modifier = Modifier.pickerRowRoom(),
@@ -1667,6 +1809,17 @@ private fun SaverVideoPicker(onDismiss: () -> Unit) {
             }
         }
     }
+}
+
+/**
+ * Keep a picker's focus inside its own row: Up/Down had no focusable target inside the dialog, so
+ * Android's focus search fell through to the sheet underneath it (owner, 2026-12-27). Swallowing
+ * those two keys here leaves Left/Right and OK to the row.
+ */
+private fun Modifier.pickerKeys(): Modifier = onPreviewKeyEvent { e ->
+    if (e.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+    e.nativeKeyEvent.keyCode == NativeKeyEvent.KEYCODE_DPAD_UP ||
+        e.nativeKeyEvent.keyCode == NativeKeyEvent.KEYCODE_DPAD_DOWN
 }
 
 /**
@@ -1704,7 +1857,7 @@ private fun InheritCard(selected: Boolean, focusRequester: FocusRequester?, labe
         ) {
             BasicText(
                 stringResource(label),
-                style = Type.Caption.copy(color = Palette.SecondaryLabel),
+                style = Type.Caption.copy(color = panelText(Palette.SecondaryLabel)),
             )
         }
     }

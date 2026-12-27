@@ -39,6 +39,7 @@ import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.layout.positionInRoot
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.core.graphics.createBitmap
@@ -61,7 +62,7 @@ import kotlin.math.roundToInt
  * rounded rect, which holds it. [seeThroughFilm]: nothing but the film lies under the panel, which
  * over a film without frames (Wallpapers.filmGlassless) is then see-through like the plate.
  */
-fun Modifier.liquidGlass(corner: Dp, bottomCorners: Boolean = true, seeThroughFilm: Boolean = false): Modifier = composed {
+fun Modifier.liquidGlass(corner: Dp, bottomCorners: Boolean = true, seeThroughFilm: Boolean = false, seeThroughClear: Boolean = false): Modifier = composed {
     // The glass a panel opened with stays while it is open, unless the wallpaper itself changes
     // (chosen in Personalize) or a playing film rolls on to its next one (filmPanelGlass). A moving
     // film that stops as a panel opens gets its glass made again
@@ -100,6 +101,14 @@ fun Modifier.liquidGlass(corner: Dp, bottomCorners: Boolean = true, seeThroughFi
     // of a playing one takes it on, and then once, faded in by rememberFrostSwap below.
     val held = remember(Wallpapers.selectedId, latest == null, panelGlass?.first) { latest }
     val (frost, under, swap) = rememberFrostSwap(held)
+    // 通透 (AerialSettings.clearPanels): the clear plate's look for panels — the sharp wallpaper
+    // under a thin milky wash, with a crisp white rim. Home does not draw itself under Personalize's
+    // settled sheet (HomeScreen clips it away), so a see-through panel there showed the window's
+    // dark background through its glass, a dark slab. The panel brings the sharp picture itself:
+    // Wallpapers.backdrop is the screen-sized picture Home shows (an Emby film's poster and wash
+    // already composed into it), drawn stretched over the screen as the frosted glass is.
+    val clearSharp = if (AerialSettings.clearPanels) Wallpapers.backdrop else null
+    val (sharp, sharpUnder, sharpSwap) = rememberFrostSwap(clearSharp)
     var at by remember { mutableStateOf(Offset.Zero) }
     var root by remember { mutableStateOf(IntSize.Zero) }
     val shape = if (bottomCorners) RoundedCornerShape(corner) else RoundedCornerShape(topStart = corner, topEnd = corner)
@@ -114,6 +123,8 @@ fun Modifier.liquidGlass(corner: Dp, bottomCorners: Boolean = true, seeThroughFi
         .drawWithCache {
             val shader = frost?.let { BitmapShader(it.asAndroidBitmap(), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
             val underShader = under?.let { BitmapShader(it.asAndroidBitmap(), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
+            val sharpShader = sharp?.let { BitmapShader(it.asAndroidBitmap(), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
+            val sharpUnderShader = sharpUnder?.let { BitmapShader(it.asAndroidBitmap(), Shader.TileMode.CLAMP, Shader.TileMode.CLAMP) }
             val radius = corner.toPx()
             val w = size.width.roundToInt().coerceAtLeast(1)
             val h = size.height.roundToInt().coerceAtLeast(1)
@@ -124,17 +135,57 @@ fun Modifier.liquidGlass(corner: Dp, bottomCorners: Boolean = true, seeThroughFi
             // fades, not with every frame of what lies on it. Drawn each frame, the Personalize
             // sheet cost MiTV-MFTR0's GPU about 29 ms a frame while focus moved along its cards.
             val glass = obtainGraphicsLayer().apply { compositingStrategy = CompositingStrategy.Offscreen }
-            var drawnAt: Offset? = null
-            var drawnRoot = IntSize.Zero
-            var drawnT = -1f
+            var drawnKey: List<Any?>? = null
+            fun place(s: BitmapShader, image: ImageBitmap) = s.setLocalMatrix(Matrix().apply {
+                setScale(root.width.toFloat() / image.width, root.height.toFloat() / image.height)
+                postTranslate(-at.x, -at.y)
+            })
             onDrawBehind {
-                if (solid) {
+                val clear = AerialSettings.clearPanels
+                if (clear && seeThroughClear) {
+                    // 通透 over Home's own wallpaper (Personalize's sheet): Home keeps drawing its
+                    // wallpaper under the sheet, so the glass only washes it with the clear plate's
+                    // thin white (0.84·c + 40) and rings it with the rim — no picture of its own to
+                    // read as a second wallpaper. The wash goes through the same baked continuous
+                    // outline as the rim (flat), so no square corner can show behind the white rim.
+                    drawImage(
+                        flat,
+                        dstSize = IntSize(w, h),
+                        colorFilter = ColorFilter.tint(Color.White.copy(alpha = CLEAR_PANEL_WASH)),
+                    )
+                    drawGlassEdge(size, radius, bottomCorners, alpha = CLEAR_PANEL_EDGE)
+                    drawClearRim(size, radius, bottomCorners)
+                } else if (clear && sharp != null && sharpShader != null && root != IntSize.Zero) {
+                    // 通透: the sharp wallpaper, washed with a thin milky white and ringed by the
+                    // clear plate's crisp rim. Kept in the same GPU layer as the frosted glass.
+                    val tSharp = sharpSwap()
+                    val key = listOf(at, root, tSharp, sharp, sharpUnder)
+                    if (key != drawnKey) {
+                        drawnKey = key
+                        place(sharpShader, sharp)
+                        glass.record(this, layoutDirection, IntSize(w, h)) {
+                            drawImage(flat, dstSize = IntSize(w, h))
+                            val u = sharpUnder
+                            if (u != null && sharpUnderShader != null && tSharp < 1f) {
+                                // A new picture fades in over the old within the outline.
+                                place(sharpUnderShader, u)
+                                drawRect(ShaderBrush(sharpUnderShader), colorFilter = ClearPanelFilter, blendMode = BlendMode.SrcIn)
+                                drawRect(ShaderBrush(sharpShader), alpha = tSharp, colorFilter = ClearPanelFilter, blendMode = BlendMode.SrcAtop)
+                            } else {
+                                drawRect(ShaderBrush(sharpShader), colorFilter = ClearPanelFilter, blendMode = BlendMode.SrcIn)
+                            }
+                            drawGlassEdge(size, radius, bottomCorners, alpha = CLEAR_PANEL_EDGE)
+                            drawClearRim(size, radius, bottomCorners)
+                        }
+                    }
+                    drawLayer(glass)
+                } else if (solid) {
                     drawImage(flat, dstSize = IntSize(w, h), colorFilter = ColorFilter.tint(if (seeThroughFilm) FilmGlass else FilmPanel))
                     if (seeThroughFilm) drawImage(filmSheen, dstSize = IntSize(w, h), filterQuality = FilterQuality.Low)
-                    drawGlassEdge(size, radius, bottomCorners)
+                    if (clear) drawClearRim(size, radius, bottomCorners) else drawGlassEdge(size, radius, bottomCorners)
                 } else if (shader == null || brush == null || root == IntSize.Zero) {
                     drawImage(flat, dstSize = IntSize(w, h), colorFilter = ColorFilter.tint(Palette.Glass))
-                    drawGlassEdge(size, radius, bottomCorners)
+                    if (clear) drawClearRim(size, radius, bottomCorners) else drawGlassEdge(size, radius, bottomCorners)
                 } else if (AerialSettings.lite) {
                     // Lite (AerialSettings.lite): one solid color, the frosted wallpaper's average as
                     // the glass would dim it, without the layer the glass needs every frame, which
@@ -144,14 +195,9 @@ fun Modifier.liquidGlass(corner: Dp, bottomCorners: Boolean = true, seeThroughFi
                     drawGlassEdge(size, radius, bottomCorners)
                 } else {
                     val t = swap()
-                    if (drawnAt != at || drawnRoot != root || drawnT != t) {
-                        drawnAt = at
-                        drawnRoot = root
-                        drawnT = t
-                        fun place(s: BitmapShader, image: ImageBitmap) = s.setLocalMatrix(Matrix().apply {
-                            setScale(root.width.toFloat() / image.width, root.height.toFloat() / image.height)
-                            postTranslate(-at.x, -at.y)
-                        })
+                    val key = listOf(at, root, t, clear, frost, under)
+                    if (key != drawnKey) {
+                        drawnKey = key
                         place(shader, frost)
                         // The outline is drawn first in the layer and the glass kept where it lies.
                         // One shader per draw: a ComposeShader of the glass and the mask (1.27-1.30)
@@ -159,15 +205,20 @@ fun Modifier.liquidGlass(corner: Dp, bottomCorners: Boolean = true, seeThroughFi
                         // and before Android 9 hardware drawing cannot compose two bitmaps.
                         glass.record(this, layoutDirection, IntSize(w, h)) {
                             drawImage(flat, dstSize = IntSize(w, h))
+                            // With no sharp picture to show, 通透 falls back to the frosted glass
+                            // in the clear plate's milky white (ClearPanelFilter), still opaque so
+                            // no dark background or tiles show through.
+                            val tint = if (clear) ClearPanelFilter else PanelTint
                             if (underShader != null && under != null && t < 1f) {
                                 // A new frosted picture fades in over the old within the outline.
                                 place(underShader, under)
-                                drawRect(ShaderBrush(underShader), colorFilter = PanelTint, blendMode = BlendMode.SrcIn)
-                                drawRect(brush, alpha = t, colorFilter = PanelTint, blendMode = BlendMode.SrcAtop)
+                                drawRect(ShaderBrush(underShader), colorFilter = tint, blendMode = BlendMode.SrcIn)
+                                drawRect(brush, alpha = t, colorFilter = tint, blendMode = BlendMode.SrcAtop)
                             } else {
-                                drawRect(brush, colorFilter = PanelTint, blendMode = BlendMode.SrcIn)
+                                drawRect(brush, colorFilter = tint, blendMode = BlendMode.SrcIn)
                             }
-                            drawGlassEdge(size, radius, bottomCorners)
+                            drawGlassEdge(size, radius, bottomCorners, alpha = if (clear) CLEAR_PANEL_EDGE else 1f)
+                            if (clear) drawClearRim(size, radius, bottomCorners)
                         }
                     }
                     drawLayer(glass)
@@ -213,12 +264,71 @@ private const val FROST_SWAP_MS = 450
  * The lit edge of a piece of glass: a sheen inside the top, and a rim bright where light falls on
  * it from the top left, faint along the sides, and catching again at the far corner.
  */
-private fun DrawScope.drawGlassEdge(size: Size, radius: Float, bottomCorners: Boolean) {
+private fun DrawScope.drawGlassEdge(size: Size, radius: Float, bottomCorners: Boolean, alpha: Float = 1f) {
     val w = size.width.roundToInt()
     val h = size.height.roundToInt()
     if (w <= 0 || h <= 0) return
-    drawImage(glassEdge(w, h, radius, 1.2.dp.toPx(), bottomCorners), dstSize = IntSize(w, h))
+    drawImage(glassEdge(w, h, radius, 1.2.dp.toPx(), bottomCorners), dstSize = IntSize(w, h), alpha = alpha)
 }
+
+/**
+ * Clear panels (通透): the clear plate's wash — about 16% white over the sharp picture (the plate
+ * thins its 50% white frost by 0.32), as 0.84·c + 40 per channel, opaque. Kept opaque so it can
+ * be drawn straight into the masked layer, and so a frosted-picture fade still blends old to new.
+ */
+private val ClearPanelFilter = ColorFilter.colorMatrix(ColorMatrix(floatArrayOf(
+    0.84f, 0f, 0f, 0f, 40f,
+    0f, 0.84f, 0f, 0f, 40f,
+    0f, 0f, 0.84f, 0f, 40f,
+    0f, 0f, 0f, 1f, 0f,
+)))
+
+/** The clear plate's milky wash as one white layer over the sharp picture: 40/255 ≈ 0.84·c + 40. */
+private const val CLEAR_PANEL_WASH = 40f / 255f
+
+/** The lit edge's strength in clear mode (the clear plate's edge is thinned to CLEAR_PLATE_TONE). */
+private const val CLEAR_PANEL_EDGE = 0.32f
+
+private const val CLEAR_RIM_GUTTER = 2
+
+/** The clear plate's crisp white rim, for panels: 1.4 dp, about 19% white, full strength. */
+private val ClearRimStroke = 1.4.dp
+
+private fun DrawScope.drawClearRim(size: Size, radius: Float, bottomCorners: Boolean) {
+    val w = size.width.roundToInt()
+    val h = size.height.roundToInt()
+    if (w <= 0 || h <= 0) return
+    val stroke = ClearRimStroke.toPx()
+    val rim = clearPanelRim(w, h, radius, stroke, bottomCorners)
+    drawImage(
+        rim,
+        dstOffset = IntOffset(-CLEAR_RIM_GUTTER, -CLEAR_RIM_GUTTER),
+        dstSize = IntSize(w + 2 * CLEAR_RIM_GUTTER, h + 2 * CLEAR_RIM_GUTTER),
+        filterQuality = FilterQuality.Low,
+    )
+}
+
+/** The clear panel's rim around the continuous outline, baked once per size. */
+private fun clearPanelRim(w: Int, h: Int, radius: Float, stroke: Float, bottomCorners: Boolean): ImageBitmap =
+    baked(listOf("clear-panel-rim", w, h, radius, stroke, bottomCorners)) {
+        val g = CLEAR_RIM_GUTTER
+        val out = createBitmap(w + 2 * g, h + 2 * g)
+        val canvas = android.graphics.Canvas(out)
+        canvas.translate(g.toFloat(), g.toFloat())
+        val inset = stroke / 2f
+        val inner = (radius - inset).coerceAtLeast(0f)
+        val paint = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = stroke
+            color = android.graphics.Color.argb(48, 255, 255, 255)
+        }
+        // A sheet that runs off the bottom of the screen has no rim along its bottom edge: only
+        // the top and the two sides, as the owner asked (2026-12-25).
+        if (!bottomCorners) canvas.clipRect(0f, 0f, w.toFloat(), h - stroke)
+        val path = smoothRectPath(Rect(inset, inset, w - inset, h - inset), inner, if (bottomCorners) inner else 0f)
+        canvas.drawPath(path.asAndroidPath(), paint)
+        out.frozen().asImageBitmap()
+    }
 
 /** The lit edge of a [w]×[h] piece of glass at full strength, white with alpha; made once per size. */
 fun glassEdge(w: Int, h: Int, radius: Float, rim: Float, bottomCorners: Boolean = true): ImageBitmap =

@@ -2324,7 +2324,20 @@ class HomeGuardService : AccessibilityService() {
             goHome()
             return
         }
-        val allowed = SystemClock.uptimeMillis() < allowStockUntil
+        var allowed = SystemClock.uptimeMillis() < allowStockUntil
+        // A visit opened for a place inside the stock launcher ends when the viewer leaves that
+        // place for the launcher's home screen: Back in Xiaomi's children's desk finished its
+        // activity and uncovered PatchWall's home, which stayed in front until Home was pressed
+        // (issue #2080).
+        val place = visitPlace
+        if (allowed && place != null && pkg == place.packageName && pkg in stockHomes) {
+            if (cls == place.className) {
+                visitPlaceSeen = true
+            } else if (visitPlaceSeen && cls in stockHomes.getValue(pkg)) {
+                endStockVisit("left ${place.className} for $cls")
+                allowed = false
+            }
+        }
         if (pkg in stockHomes) {
             // Any of its screens, uncovered once the installer of an update from Control Center closed.
             if (!allowed && isActivity(pkg, cls) && GuardSetup.installerJustClosed(this)) {
@@ -3162,6 +3175,25 @@ class HomeGuardService : AccessibilityService() {
 
         val isRunning: Boolean get() = instance != null
 
+        /**
+         * Three presses in a row reached Home about 500 ms late: a service that filters keys no
+         * longer answers Android (LatePress, issue #2091). Says in the diagnostics whether this
+         * guard still gets the keys. If it asks for them and gets none, it is the one Android waits
+         * for: bound anew, once per Home. If it gets them, another app's service holds them up.
+         */
+        fun keysComeLate(context: Context) {
+            val s = instance
+            val filtering = s?.serviceInfo?.flags?.and(AccessibilityServiceInfo.FLAG_REQUEST_FILTER_KEY_EVENTS).let { it != null && it != 0 }
+            val seen = s != null && s.keySeen && SystemClock.elapsedRealtime() - s.keyAtElapsed < LATE_KEYS_SEEN_MS
+            DiagLog.i("guard: keys reach Home 500 ms late; bound=${s != null} filtering=$filtering, the guard gets them=$seen")
+            if (filtering && !seen) {
+                DiagLog.i("guard: asked for keys and gets none; binding it anew")
+                GuardSetup.restartAccessibility(context)
+            }
+        }
+
+        private const val LATE_KEYS_SEEN_MS = 2_000L
+
         /** Brings Aerial's Home to the front as Home does; false while the guard is not running. */
         fun bringAerialBack(): Boolean {
             val s = instance ?: return false
@@ -3281,7 +3313,17 @@ class HomeGuardService : AccessibilityService() {
         @Volatile
         private var allowStockFrom = 0L
 
+        /**
+         * The screen inside the stock launcher the visit was opened for (Xiaomi's children's desk),
+         * and whether it has been seen in front; see onWindowChanged. Null for the launcher itself.
+         */
+        @Volatile
+        private var visitPlace: ComponentName? = null
+        @Volatile
+        private var visitPlaceSeen = false
+
         private fun endStockVisit(why: String) {
+            visitPlace = null
             visitContext?.let { GuardSetup.noteStockVisit(it, null) }
             if (allowStockUntil == 0L) return
             if (SystemClock.uptimeMillis() < allowStockUntil) DiagLog.i("guard: stock launcher visit over ($why)")
@@ -3296,9 +3338,11 @@ class HomeGuardService : AccessibilityService() {
          * Lets the stock launcher stay in front until Aerial is back: the viewer opened it on purpose.
          * Kept on disk too, for a guard revived in a new process (GuardSetup.noteStockVisit).
          */
-        fun allowStockLauncher(context: Context? = null) {
+        fun allowStockLauncher(context: Context? = null, place: ComponentName? = null) {
             val now = SystemClock.uptimeMillis()
             allowStockUntil = now + STOCK_VISIT_MS
+            visitPlace = place
+            visitPlaceSeen = false
             allowStockFrom = now
             (context?.applicationContext ?: instance?.applicationContext)?.let {
                 visitContext = it

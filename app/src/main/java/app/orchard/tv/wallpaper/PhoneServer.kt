@@ -175,11 +175,12 @@ class PhoneServer private constructor(
                     // The pick list for the phone: names and IDs of the libraries this login can see.
                     // Uses the values typed, not the saved ones, so it works before the first save.
                     val f = form(session)
+                    val kind = f["kind"].orEmpty().ifBlank { Emby.KIND_EMBY }
                     val c = Emby.typed(
                         f["id"].orEmpty(), f["name"].orEmpty(), f["url"].orEmpty(),
-                        f["user"].orEmpty(), f["password"].orEmpty(), picked(f)
+                        f["user"].orEmpty(), f["password"].orEmpty(), picked(f), kind
                     )
-                    val libs = if (c != null) Emby.libraries(c) else emptyList()
+                    val libs = if (c != null && Emby.playable(c)) Emby.libraries(c) else emptyList()
                     val arr = JSONArray()
                     libs.forEach { arr.put(JSONObject().put("id", it.id).put("name", it.name).put("count", it.count)) }
                     json(state().put("embyLibs", arr)
@@ -189,17 +190,23 @@ class PhoneServer private constructor(
                     // Adds or edits one "server + account" connection, then tests it. Kept even when
                     // the NAS is off now (it may be on later); the test says whether it answered.
                     val f = form(session)
+                    val kind = f["kind"].orEmpty().ifBlank { Emby.KIND_EMBY }
                     val c = Emby.typed(
                         f["id"].orEmpty(), f["name"].orEmpty(), f["url"].orEmpty(),
-                        f["user"].orEmpty(), f["password"].orEmpty(), picked(f)
+                        f["user"].orEmpty(), f["password"].orEmpty(), picked(f), kind
                     )
                     if (c == null || !c.usable()) {
-                        json(state().put("saved", false).put("embyOk", false).put("embyError", "请填地址和登录信息"))
+                        val hint = if (kind == Emby.KIND_TMDB) "请填 TMDB API Key"
+                                   else "请填地址和登录信息"
+                        json(state().put("saved", false).put("embyOk", false).put("embyError", hint))
                     } else {
                         val test = Emby.test(c, c.libs)
                         var saved = false
                         onMain {
                             saved = Emby.upsert(c)
+                            // upsert() clears the count cache; seed it from the test we just ran
+                            // so state() below does not refetch the (slow) public catalogue again.
+                            if (saved) Emby.rememberCount(c.id, test.count)
                             if (saved) Wallpapers.embyChanged(clearPicture = test.ok)
                         }
                         json(state().put("saved", saved).put("embyOk", test.ok)
@@ -213,6 +220,28 @@ class PhoneServer private constructor(
                         Emby.remove(id)
                         ok = true
                         Wallpapers.embyChanged(clearPicture = true)
+                    }
+                    json(state().put("saved", ok))
+                }
+                session.method == Method.POST && path == "/api/tmdb-clear-key" -> {
+                    var ok = false
+                    onMain {
+                        Emby.clearTmdbKey()
+                        ok = true
+                        // The built-in source is gone from actives(); drop the stale row, picture,
+                        // logo and info panels too, or the dots keep pointing at a film that can no
+                        // longer be staged (taps do nothing) and the panels mismatch the picture.
+                        Wallpapers.embyChanged(clearPicture = true)
+                    }
+                    json(state().put("saved", ok))
+                }
+                session.method == Method.POST && path == "/api/tmdb-clear-cache" -> {
+                    var ok = false
+                    onMain {
+                        Emby.clearImageCache()
+                        ok = true
+                        // Refetch the list so the cache is repopulated from the current trending set.
+                        Wallpapers.embyChanged(clearPicture = false)
                     }
                     json(state().put("saved", ok))
                 }
@@ -524,6 +553,8 @@ class PhoneServer private constructor(
                         .put("name", it.name)
                         .put("base", it.base)
                         .put("user", it.user)
+                        .put("kind", it.kind)
+                        .put("label", Emby.label(it))
                         .put("active", it.id in Emby.activeIds())
                         .put("available", Emby.available(it))
                         .put("libs", JSONArray(it.libs.toList())))

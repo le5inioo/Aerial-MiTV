@@ -19,10 +19,12 @@ import java.security.MessageDigest
  *
  * tvOS's standard focus relies on the Siri Remote's touch surface: the icon tilts with the thumb, and
  * that motion is what the eye follows. With the D-pad remotes these TVs ship with, the icon only
- * grows, and owners lost track of it. High Contrast adds a white frame and is the default here.
+ * grows, and owners lost track of it. High Contrast (stored key kept) draws a framed glass lens and
+ * is the default here; Standard is the plain lift, and Standard's key now holds Borderless Glass,
+ * the glass highlight without any frame.
  */
 enum class FocusStyle(val key: String) {
-    Standard("standard"), HighContrast("high_contrast");
+    Standard("standard"), HighContrast("high_contrast"), Plain("plain");
 
     companion object {
         fun of(key: String?) = entries.firstOrNull { it.key == key } ?: HighContrast
@@ -42,14 +44,16 @@ enum class UiSounds(val key: String) {
 }
 
 /**
- * How much of the interface's light and motion to draw. Full is the glass panels, a focused tile's
- * sheen, parallax and shadow, and the panel's highest refresh rate. Lite draws the panels in plain
- * dark glass (no offscreen layer per frame), a focused tile without sheen, parallax or shadow, and
- * stays at 60 Hz: for TVs whose GPU cannot keep up (issues #232, #354). Auto is Lite on a low-end
- * TV (DeviceClass) and Full elsewhere.
+ * How much of the interface's light and motion to draw (面板效果). Full (磨砂) is the frosted glass
+ * panels, a focused tile's sheen, parallax and shadow, and the panel's highest refresh rate.
+ * Clear (通透) keeps the same panels and motion but draws the glass thinned, so the sharp wallpaper
+ * shows through, with the crisp white rim the clear plate has. Lite (纯色) draws the panels in
+ * plain dark glass (no offscreen layer per frame), a focused tile without sheen, parallax or
+ * shadow, and stays at 60 Hz: for TVs whose GPU cannot keep up (issues #232, #354). Auto is Lite on
+ * a low-end TV (DeviceClass) and Full elsewhere.
  */
 enum class Effects(val key: String) {
-    Auto("auto"), Full("full"), Lite("lite");
+    Auto("auto"), Full("full"), Clear("clear"), Lite("lite");
 
     companion object {
         fun of(key: String?) = entries.firstOrNull { it.key == key } ?: Auto
@@ -149,6 +153,9 @@ object AerialSettings {
 
     /** The Liquid Glass plate under the top row; some prefer the apps straight on the wallpaper (#151). */
     var homePlate by mutableStateOf(true); private set
+
+    /** Clear (borderless glass) top-row plate: mostly wallpaper showing, with a crisp white rim. */
+    var clearPlate by mutableStateOf(false); private set
 
     /** The clock, with the date and weather, in the top right instead of the top left. */
     var clockRight by mutableStateOf(false); private set
@@ -259,6 +266,9 @@ object AerialSettings {
 
     /** Draw the lighter interface (see [Effects]). */
     val lite: Boolean get() = effects == Effects.Lite || (effects == Effects.Auto && lowEnd)
+
+    /** Panels thinned so the sharp wallpaper shows through them, as the clear plate (通透). */
+    val clearPanels: Boolean get() = effects == Effects.Clear
     private const val DEFAULT_SCREENSAVER_MINUTES = 5
 
     val HOME_COLUMNS = 4..6
@@ -292,6 +302,7 @@ object AerialSettings {
         homeLocked = prefs.getBoolean("home_locked", false)
         photoMinutes = prefs.getInt("photo_minutes", DAY_MINUTES).takeIf { it in PHOTO_MINUTES } ?: DAY_MINUTES
         homePlate = prefs.getBoolean("home_plate", true)
+        clearPlate = homePlate && prefs.getBoolean("clear_plate", false)
         chosenAllNames = prefs.getBoolean("show_all_names", false)
         wallpaperAlwaysMoves = prefs.getBoolean("wallpaper_always_moves", false)
         wakeAnimation = prefs.getBoolean("wake_animation", true)
@@ -383,6 +394,17 @@ object AerialSettings {
     fun chooseHomePlate(on: Boolean) {
         homePlate = on
         app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit { putBoolean("home_plate", on) }
+    }
+
+    /** 0 frosted glass, 1 clear (通透), 2 none. */
+    fun choosePlateStyle(style: Int) {
+        val s = style.coerceIn(0, 2)
+        homePlate = s != 2
+        clearPlate = s == 1
+        app.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit {
+            putBoolean("home_plate", homePlate)
+            putBoolean("clear_plate", clearPlate)
+        }
     }
 
     fun chooseClockRight(on: Boolean) {

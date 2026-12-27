@@ -1,5 +1,7 @@
 package app.orchard.tv.ui.theme
 
+import app.orchard.tv.settings.AerialSettings
+
 import android.os.Build
 import androidx.compose.animation.core.CubicBezierEasing
 import androidx.compose.runtime.staticCompositionLocalOf
@@ -21,6 +23,9 @@ import app.orchard.tv.R
  */
 fun canvasDensity(metrics: android.util.DisplayMetrics): Float =
     minOf(metrics.widthPixels, metrics.heightPixels * 16 / 9) / 960f
+
+/** 通透面板下浅灰文字在明亮壁纸上读不清，一律用纯白；其余面板效果保持原色。 */
+internal fun panelText(color: Color): Color = if (AerialSettings.clearPanels) Color.White else color
 
 /** tvOS dark appearance. Values follow Apple's system colors for the dark, elevated context. */
 object Palette {

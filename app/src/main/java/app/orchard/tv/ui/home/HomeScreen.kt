@@ -39,6 +39,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -83,11 +84,12 @@ import app.orchard.tv.HomeViewModel
 import app.orchard.tv.Overlay
 import app.orchard.tv.R
 import app.orchard.tv.settings.AerialSettings
+import app.orchard.tv.settings.FocusStyle
 import app.orchard.tv.settings.Restricted
 import app.orchard.tv.guard.KidsWatch
 import app.orchard.tv.apps.AppEntry
 import app.orchard.tv.ui.control.ControlCenter
-import app.orchard.tv.ui.wallpaper.SheetCovers
+import app.orchard.tv.ui.wallpaper.SheetHeight
 import app.orchard.tv.ui.wallpaper.WallpaperSheet
 import app.orchard.tv.wallpaper.AerialFormats
 import app.orchard.tv.wallpaper.Emby
@@ -157,7 +159,7 @@ private object ControlCenterWarmed { var done = false }
 
 private const val CC_WARM_AFTER_MS = 3_000L
 
-private val GridMargin = 56.dp
+private val GridMargin = 64.dp
 
 /** The highest the row above may sit once Home has scrolled into the grid: clear of the status pill. */
 private val RowAboveTop = 72.dp
@@ -224,7 +226,10 @@ private class GridMetrics(screenW: Dp, screenH: Dp, val columns: Int, oneRow: Bo
      * between the rows, or on the plate, which grows by [firstGap]. Lifting the row for them as
      * well showed the second row nearly three times as far (issue #540).
      */
-    val topRowY = when {
+    /** The rows on the shelf, over the plate: the top row, and in two-row mode the second too. */
+    val shelfRows = if (oneRow) 1 else 2
+
+    private val topRowYBase = when {
         !oneRow -> maxOf(twoRowFit, twoRowFloor)
         peek -> screenH - pitchY - 12.dp - firstGap
         // Nothing peeks under the row, so it goes as low as it fits: the plate as far from the
@@ -232,6 +237,21 @@ private class GridMetrics(screenW: Dp, screenH: Dp, val columns: Int, oneRow: Bo
         plate -> screenH - tileH - (PlateMarginBottom + PlatePadV) - firstGap
         else -> screenH - tileH - 70.dp
     }
+
+    /** Where the plate's bottom edge sat before the shelf dropped. */
+    private val plateBottomBase = topRowYBase + tileH +
+        if (plate) PlatePadV + firstGap + (if (shelfRows > 1) shelfSecond else 0.dp) else 0.dp
+
+    /**
+     * The film dots used to sit halfway between the plate's bottom edge and the screen's bottom
+     * edge. Now the dots sit above the shelf: drop the shelf so its bottom edge lands where the
+     * dots' centre was, and lift the dots by the same distance above the shelf. Every wallpaper
+     * uses the same drop, so the top row and its plate never jump when switching wallpapers.
+     */
+    val dockerDrop = (screenH - plateBottomBase).coerceAtLeast(0.dp) / 2f
+    val topRowY = topRowYBase + dockerDrop
+    /** Top of the 16 dp dot row, centred [dockerDrop] above the shelf's top edge. */
+    val dotTop = topRowY - (if (plate) PlatePadV else 0.dp) - dockerDrop - 8.dp
 
     /**
      * Where a row rests once you go down into the grid: the row above stays in view, its top under
@@ -256,9 +276,6 @@ private class GridMetrics(screenW: Dp, screenH: Dp, val columns: Int, oneRow: Bo
      * almost every layout; it used to lift whenever a name went under the second row.
      */
     val shelfLift = if (oneRow) 0.dp else topRowY - twoRowFit
-
-    /** The rows on the shelf, over the plate: the top row, and in two-row mode the second too. */
-    val shelfRows = if (oneRow) 1 else 2
 
     fun slot(index: Int, onTop: Boolean): Pair<Dp, Dp> {
         val row = index / columns
@@ -299,8 +316,6 @@ private const val HOME_SHOT_AFTER_MS = 450L
 /** How often that picture is taken again while Control Center stays open, for the clock. */
 private const val HOME_SHOT_EVERY_MS = 30_000L
 
-/** How often the media-library wallpaper turns to the film dealt in advance (owner, 2026-12-12). */
-private const val EMBY_TURN_MS = 30_000L
 
 /**
  * The brief window, opened by an Up press in the top row, in which the status pill may take
@@ -319,6 +334,7 @@ fun HomeScreen(
     onAppInfo: (String) -> Unit,
     onUninstall: (String) -> Unit,
     onStartScreensaver: () -> Unit,
+    onPreviewScreensaver: () -> Unit,
 ) {
     val apps = vm.apps
     val overlay = vm.overlay
@@ -332,9 +348,10 @@ fun HomeScreen(
     fun requester(key: String) = requesters.getOrPut(key) { FocusRequester() }
     val pillRequester = remember { FocusRequester() }
     val pillEntry = remember { PillEntry() }
-    // The film capsule is where focus lands when Home comes back. Down follows the normal
-    // focus search to the first row of tiles, so the dots never steal the shelf's remote steps.
+    // The film capsule is where focus lands when Home comes back. With the dots above the shelf,
+    // Down goes play capsule -> dots -> first row of tiles; Up from the capsule opens the pill.
     val playRequester = remember { FocusRequester() }
+    var playFocused by remember { mutableStateOf(false) }
     val dotRequesters = remember { List(5) { FocusRequester() } }
     // A small horizontal bump at the row's two ends, one per dot, as the tiles do at theirs.
     val dotNudges = remember { List(5) { Animatable(0f) } }
@@ -342,6 +359,9 @@ fun HomeScreen(
     // for the rest of the visit (the owner, 2026-12-13).
     var dotsFocused by remember { mutableStateOf(0) }
     LaunchedEffect(dotsFocused) { Wallpapers.setEmbyPicksEngaged(dotsFocused > 0) }
+    // One-time tip the first time a dot gets focus in the media-library wallpaper (2026-12-23).
+    var dotSwapHint by remember { mutableStateOf(false) }
+    var hintDotIndex by remember { mutableStateOf(0) }
     val appContext = LocalContext.current
     val firmwareInputPanel = remember {
         SystemProbe.tclInputPanel(appContext) != null || SystemProbe.coocaaInputPanel(appContext) ||
@@ -349,6 +369,9 @@ fun HomeScreen(
     }
 
     var focusedKey by remember { mutableStateOf<String?>(null) }
+    // Whether a tile itself holds the focus right now (focusedKey is kept while focus is away, on
+    // the dots, the play capsule or the pill, for Down/Up to return to it).
+    var tileFocused by remember { mutableStateOf(false) }
     // Where focus goes when the overlay closes, when that is not the tile it was on. Kept apart
     // from focusedKey: a closing menu hands focus to whatever tile lies under it first.
     var focusAfterOverlay by remember { mutableStateOf<String?>(null) }
@@ -504,6 +527,12 @@ fun HomeScreen(
         if (windowFocused && vm.homeResetPending && vm.loaded) {
             withFrameNanos { }
             dragged = false
+            // Reset the remembered grid row too: when the film's play capsule takes focus below,
+            // no tile gets onFocusChanged, so without this the grid stayed scrolled down and Home
+            // looked unaffected by the Home key (owner, 2026-12-23).
+            focusedKey = apps.firstOrNull()?.key
+            pillFocused = false
+            lastFocusedIndex = 0
             // A new visit draws a fresh five, and focus goes straight to the film's play capsule:
             // the remote can start the film without a step through the tiles (the owner, 2026-12-12).
             dotsFocused = 0
@@ -580,11 +609,13 @@ fun HomeScreen(
                         true
                     }
                     NativeKeyEvent.KEYCODE_DPAD_UP -> {
-                        // Up from the top row is the only deliberate way onto the status pill;
-                        // open the pill for that move only (dots have their own Up to the play
-                        // capsule, so they do not count as the top row here).
+                        // Up from the play capsule, or from the first row of tiles when there are no
+                        // film dots above it, is the deliberate way onto the status pill; open the
+                        // pill for that move only. With dots, the top row's own Up goes to the lit
+                        // dot instead (AppTile.upFocusRequester).
                         if (overlay == Overlay.None && moving == null && !pillFocused && kidsLock == null &&
-                            dotsFocused == 0 && focusedIndex in 0 until minOf(apps.size, columns)
+                            dotsFocused == 0 &&
+                            (playFocused || focusedIndex in 0 until minOf(apps.size, columns))
                         ) pillEntry.allowedUntil = SystemClock.uptimeMillis() + 400L
                         false
                     }
@@ -619,13 +650,20 @@ fun HomeScreen(
         val hasPlate = AerialSettings.homePlate
         val largeClock = AerialSettings.largeClock
         val clockRightNow = AerialSettings.clockRight
+        // Personalize's sheet covers everything below the large clock: hide the weather and the
+        // film's details (tags, synopsis, play/ban buttons) so only the time (or the film's logo)
+        // shows in the gap above it.
+        val sheetOpen = overlay is Overlay.Wallpaper
         // An Emby wallpaper can put the film's logo or name where the clock was (the owner,
         // 2026-12-11), and its details under it. Either switch takes over the clock slot.
         val nameMode = Emby.nameMode()
+        // A film with no logo falls back to its name as text, so the corner is never blank
+        // when LOGO is chosen (the owner, 2026-12-25).
+        val shownNameMode = if (nameMode == "logo" && Wallpapers.embyLogo == null) "text" else nameMode
         val logoInsteadOfClock = Wallpapers.embyActive &&
-            nameMode == "logo" && Wallpapers.embyLogo != null
+            shownNameMode == "logo" && Wallpapers.embyLogo != null
         val nameInsteadOfClock = Wallpapers.embyActive &&
-            nameMode == "text" && Wallpapers.embyInfo?.name?.isNotBlank() == true
+            shownNameMode == "text" && Wallpapers.embyInfo?.name?.isNotBlank() == true
         val infoInsteadOfClock = Wallpapers.embyActive &&
             Emby.showInfo() && Wallpapers.embyInfo != null
         val embySpot = logoInsteadOfClock || nameInsteadOfClock || infoInsteadOfClock
@@ -636,10 +674,16 @@ fun HomeScreen(
         // film block, keep that slot empty while it loads rather than draw a throwaway clock; a
         // setup with no film block at all still keeps its clock.
         val embyInfoPending = Wallpapers.topSlotWantsEmby &&
-            (nameMode == "logo" || nameMode == "text" || Emby.showInfo()) && !embySpot
+            (shownNameMode == "logo" || shownNameMode == "text" || Emby.showInfo()) && !embySpot
         // The status-bar-time switch now puts HH:MM in the pill, left of WiFi, rather than in the
         // corner block; the pill's own in-grid time is suppressed so it is never shown twice.
         val embyLeadingTime = Wallpapers.embyActive && Emby.showStatusBarTime()
+        // The film dots are the main library wallpaper's shelf: they belong to the thirty-second
+        // carousel. An "Each App" tile that chose the library is a still picture that follows the
+        // tile (no dots, no timer), so the dots are only for the wallpaper itself (the owner,
+        // 2026-12-14). The film's logo, details, play and ban still show for that tile via embyActive.
+        val dotsOn = Wallpapers.selectedId == Wallpapers.EMBY && Emby.showInfo() &&
+            Wallpapers.embyInfo != null && Wallpapers.embyPicks.isNotEmpty()
         val metrics = remember(maxWidth, maxHeight, columns, oneRow, plateNames, peek, hasPlate, largeClock, clockRightNow) {
             GridMetrics(maxWidth, maxHeight, columns, oneRow, plateNames, peek, hasPlate, largeClock, clockRightNow)
         }
@@ -649,17 +693,12 @@ fun HomeScreen(
         val embyMaxWidth = metrics.pitchX + metrics.tileW
         val embyMaxHeight = maxHeight * 0.5f - 28.dp
         val collapsePx = with(density) { metrics.collapse.toPx() }
-        // The film dots are the main library wallpaper's shelf: they belong to the thirty-second
-        // carousel. An "Each App" tile that chose the library is a still picture that follows the
-        // tile (no dots, no timer), so the dots are only for the wallpaper itself (the owner,
-        // 2026-12-14). The film's logo, details, play and ban still show for that tile via embyActive.
-        val showDots = Wallpapers.selectedId == Wallpapers.EMBY && Emby.showInfo() &&
-            Wallpapers.embyInfo != null && Wallpapers.embyPicks.isNotEmpty() &&
+        val showDots = dotsOn &&
             overlay == Overlay.None && !vm.screensaverVisible && kidsLock == null && !inGrid
-        // Down from the last row still on the shelf reaches the dots; in two rows that is the
-        // second, in one row the first (the owner's focus order: play/ban -> first row -> dots ->
-        // grid, 2026-12-13).
-        val lastShelfRow = (minOf(metrics.shelfRows, rows).coerceAtLeast(1) - 1)
+        // The dot lit for the film on screen: Up from the first row of tiles lands there, and
+        // Down from the play capsule goes to it too (owner's focus order, 2026-12-23).
+        val litDotIndex = Wallpapers.embyPicks.indexOfFirst { it.id == Wallpapers.embyFilm }
+            .coerceAtLeast(0)
 
         // Into the grid as from one row: the first row whole at the top. Two rows go in a row
         // further down, from the second shelf row to the third, so they scroll a row less; scrolled
@@ -860,14 +899,30 @@ fun HomeScreen(
         // behind an app: turning there only showed a fresh picture the moment Home came back, on
         // top of the one it had just dealt (the owner, 2026-12-13: two pictures in a blink).
         val embyCarousel = embyMain && filmId == Wallpapers.EMBY
-        val embyCanTurn by rememberUpdatedState(
+        val wallpaperCanTurn by rememberUpdatedState(
             !vm.screensaverVisible && overlay == Overlay.None && moving == null && windowFocused,
         )
-        LaunchedEffect(embyCarousel) {
+        val embyRefreshSec = Emby.refreshSeconds(wallpaper = true)
+        val embyRefreshVer by Emby.refreshVersionState.collectAsState()
+        LaunchedEffect(embyCarousel, embyRefreshSec, embyRefreshVer) {
             if (!embyCarousel) return@LaunchedEffect
             while (true) {
-                delay(EMBY_TURN_MS)
-                if (embyCanTurn) Wallpapers.turnEmby()
+                delay(embyRefreshSec * 1000L)
+                DiagLog.i("emby wallpaper tick sec=$embyRefreshSec")
+                if (wallpaperCanTurn) Wallpapers.turnEmby()
+            }
+        }
+        // The image-host wallpaper takes a new picture at the interval chosen in its settings,
+        // while Home is in front (same guard as the Emby carousel).
+        val webhostCarousel = Wallpapers.selectedId == Wallpapers.WEBHOST && filmId == Wallpapers.WEBHOST
+        val webhostRefreshSec = Wallpapers.webHostRefreshSeconds(wallpaper = true)
+        val webhostRefreshVer by Wallpapers.webHostRefreshVersionState.collectAsState()
+        LaunchedEffect(webhostCarousel, webhostRefreshSec, webhostRefreshVer) {
+            if (!webhostCarousel) return@LaunchedEffect
+            while (true) {
+                delay(webhostRefreshSec * 1000L)
+                DiagLog.i("webhost wallpaper tick sec=$webhostRefreshSec")
+                if (wallpaperCanTurn) Wallpapers.refreshWebHost(force = true)
             }
         }
         // Whether a film plane is on screen this frame: the picture goes fully opaque the moment
@@ -946,9 +1001,6 @@ fun HomeScreen(
                     if (ccOpen && Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                         homeLayer.record { this@drawWithContent.drawContent() }
                         drawLayer(homeLayer)
-                    } else if (sheetIn) {
-                        // Under Personalize's settled sheet, only what shows above it.
-                        clipRect(bottom = size.height - SheetCovers.toPx()) { this@drawWithContent.drawContent() }
                     } else drawContent()
                 },
         ) {
@@ -1084,6 +1136,7 @@ fun HomeScreen(
                 // Dots run left to right: the next one pushes in from the right, the previous
                 // one from the left (the owner, 2026-12-13).
                 pushDirection = Wallpapers.embyPickStep,
+                plateShow = { overlay !is Overlay.Wallpaper },
             )
 
             // Before Android 7 there is no picture of Home under Control Center (issue #466), so the
@@ -1097,13 +1150,28 @@ fun HomeScreen(
             // any row above it is cut in that gap (the owner, 2026-12-04).
             val rowAboveTop = metrics.restY - metrics.pitchY
             val topCutPx = with(density) { ((62.dp + rowAboveTop) / 2f).toPx() }
-            Box(Modifier.fillMaxSize()) {
+            Box(Modifier.fillMaxSize().drawWithContent {
+                // Under Personalize's settled sheet, only what shows above it. The wallpaper
+                // (HomeBackground, drawn behind this) stays whole: with clear panels (通透) the
+                // sheet is clear glass over that one picture.
+                if (sheetIn || overlay is Overlay.Wallpaper) clipRect(bottom = size.height - SheetHeight.toPx()) { this@drawWithContent.drawContent() }
+                else drawContent()
+            }) {
             // The dim wash is a diagonal shade from the screen's own top-left corner, behind
             // everything on Home, so it has no visible rectangle and does not scroll with the rows.
+            // It fades away under Personalize's sheet: the foreground clip at the sheet's top
+            // would otherwise cut this diagonal wash into a hard horizontal edge, whose left end
+            // shows as a square corner just outside the sheet's rounded top-left corner (Emby only,
+            // in every panel effect — the owner, 2026-12-25).
+            val dimFade by animateFloatAsState(
+                targetValue = if (overlay is Overlay.Wallpaper) 0f else 1f,
+                animationSpec = tween(200, easing = Motion.EaseOut),
+                label = "emby-dim-fade",
+            )
             EmbyCornerDim(
                 visible = Wallpapers.embyActive && Emby.showDim(),
                 modifier = Modifier.graphicsLayer {
-                    alpha = 1f - (scroll.value / collapsePx * 1.6f).coerceIn(0f, 1f)
+                    alpha = dimFade * (1f - (scroll.value / collapsePx * 1.6f).coerceIn(0f, 1f))
                 },
             )
             Box(
@@ -1118,13 +1186,18 @@ fun HomeScreen(
                     ShelfEmbySpot(
                         logo = Wallpapers.embyLogo,
                         name = Wallpapers.embyInfo?.name,
-                        nameMode = nameMode,
+                        nameMode = shownNameMode,
                     info = Wallpapers.embyInfo?.takeIf { Emby.showInfo() },
                     alignEnd = clockRight,
                     maxWidth = embyMaxWidth,
                     maxHeight = embyMaxHeight,
                     playRequester = playRequester,
-                    downRequester = apps.firstOrNull()?.let { requester(it.key) },
+                    banDownRequester = if (showDots) dotRequesters.getOrNull(litDotIndex)
+                    else apps.firstOrNull()?.let { requester(it.key) },
+                    dotRequester = if (showDots) dotRequesters.getOrNull(litDotIndex) else null,
+                    playUpRequester = pillRequester,
+                    onPlayFocused = { playFocused = it },
+                    hideInfo = sheetOpen,
                     modifier = Modifier
                         .diagLayer("emby-logo")
                         .align(if (clockRight) Alignment.TopEnd else Alignment.TopStart)
@@ -1156,6 +1229,7 @@ fun HomeScreen(
                         toSaver = { clockToSaver.value },
                         saving = vm.screensaverVisible,
                         away = carrying,
+                        hideWeather = sheetOpen,
                     )
                 } else if (!clockRight && !embyInfoPending) {
                     CornerClock(
@@ -1169,6 +1243,7 @@ fun HomeScreen(
                             },
                         toSaver = { toSaver.value },
                         saving = vm.screensaverVisible,
+                        hideWeather = sheetOpen,
                     )
                 }
             }
@@ -1188,6 +1263,28 @@ fun HomeScreen(
                     !oneRow -> columns * 2
                     !peek -> columns
                     else -> Int.MAX_VALUE
+                }
+                // One glass lens gliding with focus (borderless glass, and Standard's sheen). Its
+                // visibility is shared with Standard's fill, drawn first, underneath the tiles.
+                val lensStyle = AerialSettings.focusStyle
+                val lensShown = (lensStyle == FocusStyle.HighContrast || lensStyle == FocusStyle.Standard) &&
+                    focusedIndex >= 0 && tileFocused && !pillFocused && gridEnabled && moving == null
+                // Standard's fill glides behind the tiles: they cover it as it passes and hide it
+                // completely once it lands, so nothing is laid over the settled tile.
+                if (lensStyle == FocusStyle.Standard && lensShown) {
+                    val (fx, fy) = metrics.slot(focusedIndex, onTop = !inGrid)
+                    SlideFocusFill(
+                        index = focusedIndex,
+                        slotX = fx,
+                        slotY = fy,
+                        tileW = metrics.tileW,
+                        tileH = metrics.tileH,
+                        row = focusedIndex / columns,
+                        shelfRows = metrics.shelfRows,
+                        lift = { lift },
+                        fade = { (toSaver.value / 0.6f).coerceIn(0f, 1f) },
+                        reduced = reduced,
+                    )
                 }
                 apps.forEachIndexed { index, app ->
                     key(app.key) {
@@ -1211,7 +1308,9 @@ fun HomeScreen(
                                 focusedKey = app.key
                                 lastFocusedIndex = index
                                 pillFocused = false
+                                tileFocused = true
                             },
+                            onFocusLost = { tileFocused = false },
                             onClick = { bounds ->
                                 val mover = moving
                                 if (mover == null) {
@@ -1256,20 +1355,37 @@ fun HomeScreen(
                                     } else Modifier,
                                 ),
                             rowEnd = index % columns == columns - 1 || index == apps.lastIndex,
-                            // Down from the shelf keeps the film on screen: land on the dot that
-                            // is lit for the current wallpaper, not always the first one (the
-                            // owner, 2026-12-13). showEmbyPick is a no-op on that same dot.
-                            downFocusRequester = if (showDots && index / columns == lastShelfRow)
-                                dotRequesters.getOrNull(
-                                    Wallpapers.embyPicks.indexOfFirst { it.id == Wallpapers.embyFilm }
-                                        .coerceAtLeast(0)
-                                ) else null,
+                            // Top row: its shadow stays attached so moving focus along it only
+                            // changes alpha instead of adding a drawing layer mid-spring.
+                            keepLayers = index < columns,
+                            // Up from the first row of tiles (the shelf) keeps the film on screen:
+                            // land on the dot that is lit for the current wallpaper, not always the
+                            // first one (the owner, 2026-12-23). showEmbyPick is a no-op on that dot.
+                            upFocusRequester = if (showDots && index / columns == 0)
+                                dotRequesters.getOrNull(litDotIndex) else null,
                             // On the glass plate only with every name shown (an earlier build showed
                             // the focused one alone there, but it sat oddly on the glass).
                             showName = plate == null || index >= columns * metrics.shelfRows || plateNames,
                             nameOnPlate = plate != null && index < columns * metrics.shelfRows,
                         )
                     }
+                }
+                // The lens above the tiles: the borderless glass pane, or Standard's sheen.
+                if (lensShown) {
+                    val (lx, ly) = metrics.slot(focusedIndex, onTop = !inGrid)
+                    SlideFocusLens(
+                        style = lensStyle,
+                        index = focusedIndex,
+                        slotX = lx,
+                        slotY = ly,
+                        tileW = metrics.tileW,
+                        tileH = metrics.tileH,
+                        row = focusedIndex / columns,
+                        shelfRows = metrics.shelfRows,
+                        lift = { lift },
+                        fade = { (toSaver.value / 0.6f).coerceIn(0f, 1f) },
+                        reduced = reduced,
+                    )
                 }
             }
             }
@@ -1292,7 +1408,7 @@ fun HomeScreen(
                 ShelfEmbySpot(
                     logo = Wallpapers.embyLogo,
                     name = Wallpapers.embyInfo?.name,
-                    nameMode = nameMode,
+                    nameMode = shownNameMode,
                     info = Wallpapers.embyInfo?.takeIf { Emby.showInfo() },
                     alignEnd = true,
                     maxWidth = embyMaxWidth,
@@ -1331,10 +1447,10 @@ fun HomeScreen(
                 focusRequester = pillRequester,
                 modifier = Modifier
                     .diagLayer("pill")
-                    // Down goes back to the top-row tile Up came from, not to the nearest one,
-                    // which under the pill is the last of the row (issue #703). Left and right do
-                    // too: an elder who strayed up here pressed them and nothing moved (#1215).
-                    // Without that tile, left is the row's last and right its first.
+                    // Down goes back to the play capsule (or the top-row tile without dots), not
+                    // to the nearest one, which under the pill is the last of the row (#703). Left
+                    // and right go to the top-row tile too: an elder who strayed up here pressed
+                    // them and nothing moved (#1215). Without that tile, left is the row's last.
                     .focusProperties {
                         // Unfocusable unless the pill already holds focus or an Up press in the
                         // top row has just opened it: initial focus, focus restored after another
@@ -1349,6 +1465,7 @@ fun HomeScreen(
                         } else if (rowEnd >= 0) {
                             left = requester(apps[rowEnd].key); right = requester(apps[0].key)
                         }
+                        if (showDots) down = playRequester
                     }
                     .graphicsLayer {
                         alpha = 1f - (toSaver.value * 2f).coerceIn(0f, 1f)
@@ -1544,6 +1661,7 @@ fun HomeScreen(
         WallpaperSheet(
             visible = overlay is Overlay.Wallpaper,
             onSettled = { sheetIn = it },
+            returnFocusTick = vm.saverPreviewReturn,
             warm = sheetWarm,
             onDismiss = { vm.overlay = Overlay.ControlCenter() },
             hiddenCount = vm.hiddenApps.size,
@@ -1558,10 +1676,9 @@ fun HomeScreen(
                 else vm.whenUnlocked { AerialSettings.chooseHomeLocked(false); vm.overlay = Overlay.Wallpaper }
             },
             onKids = vm::setUpKidsMode,
-            onStartScreensaver = {
-                vm.overlay = Overlay.None
-                onStartScreensaver()
-            },
+            // This callback is only used by the screensaver type's long-press preview. Keep the
+            // sheet open underneath so leaving the preview comes back to the Screensaver tab.
+            onStartScreensaver = onPreviewScreensaver,
             onPin = { on ->
                 if (on) vm.overlay = Overlay.Pin(PinMode.Create) { vm.overlay = Overlay.Wallpaper }
                 // Kids mode cannot be left without a PIN: it goes with it.
@@ -1577,16 +1694,16 @@ fun HomeScreen(
             onCancel = { vm.overlay = Overlay.None },
         )
 
-        // Five film dots sit halfway between the bottom of the first row's plate and the screen's
-        // bottom edge. They belong to the shelf: down in the grid they go away. Stepping onto one
-        // switches the whole film block and holds the thirty-second turn while the dots have the
-        // focus; leaving them lets the turn go on again.
-        val plateBottom = metrics.topRowY + metrics.tileH +
-            if (AerialSettings.homePlate && apps.isNotEmpty()) PlatePadV else 0.dp
-        val dotTop = (plateBottom + maxHeight) / 2f - 8.dp
-        // Down from the dots enters the grid at its first row, one step below the shelf.
-        val gridStart = columns * metrics.shelfRows
-        val gridRequester = apps.getOrNull(gridStart)?.let { requester(it.key) }
+        // Five film dots sit just above the shelf's glass plate, which drops to meet them; they
+        // belong to the shelf and go away down in the grid. Stepping onto one switches the whole
+        // film block and holds the turn while the dots have the focus; leaving them lets the turn
+        // go on again (the owner, 2026-12-23).
+        val dotTop = metrics.dotTop
+        // Down from the dots returns to the first row of tiles (the shelf); Up goes to the play
+        // capsule, so the vertical chain follows the screen from top to bottom.
+        val shelfRequester = if (focusedIndex in 0 until minOf(apps.size, columns))
+            focusedKey?.let { requester(it) }
+        else apps.firstOrNull()?.let { requester(it.key) }
         if (showDots) {
             val picks = Wallpapers.embyPicks.take(5)
             Row(
@@ -1606,6 +1723,16 @@ fun HomeScreen(
                         onClick = { Wallpapers.showEmbyPick(i) },
                         focusRequester = dotRequesters.getOrNull(i),
                         enabled = gridEnabled,
+                        // Long press a dot swaps to the next backdrop of the film on screen, for
+                        // both TMDB and Emby library films (a short press still picks that film).
+                        // Silent on purpose: cycleBackdrop no-ops when there is only one still.
+                        onLongClick = {
+                            scope.launch(Dispatchers.IO) {
+                                if (Emby.cycleBackdrop()) withContext(Dispatchers.Main) {
+                                    Wallpapers.embyBackdropChanged()
+                                }
+                            }
+                        },
                         // At the two ends, Left/Right behave like a tile's wall: the focus stays,
                         // a limit sound and a small bump say there is nothing beyond. Returning
                         // true consumes the key so Compose's default search cannot wander off.
@@ -1629,7 +1756,7 @@ fun HomeScreen(
                             .offset { IntOffset(dotNudges[i].value.roundToInt(), 0) }
                             .focusProperties {
                                 up = playRequester
-                                if (gridRequester != null) down = gridRequester
+                                if (shelfRequester != null) down = shelfRequester
                                 // Only the ends get a wall: the rest keep their normal left/right
                                 // search so the remote can walk the row.
                                 if (i == 0) left = FocusRequester.Cancel
@@ -1639,6 +1766,10 @@ fun HomeScreen(
                                 if (it.isFocused) {
                                     dotsFocused += 1
                                     Wallpapers.showEmbyPick(i)
+                                    if (Wallpapers.dotSwapHintNeeded()) {
+                                        hintDotIndex = i
+                                        dotSwapHint = true
+                                    }
                                 } else {
                                     dotsFocused = (dotsFocused - 1).coerceAtLeast(0)
                                 }
@@ -1679,6 +1810,17 @@ fun HomeScreen(
                     }
                 }
             }
+        }
+
+        if (showDots && dotSwapHint) {
+            SwapHint(
+                text = stringResource(R.string.emby_swap_hint_dot),
+                onAck = {
+                    Wallpapers.dotSwapHintAck()
+                    dotSwapHint = false
+                    scope.launch { dotRequesters.getOrNull(hintDotIndex)?.requestFocus() }
+                },
+            )
         }
 
         NoticeBanner(vm.notice, Modifier.align(Alignment.TopCenter).padding(top = 24.dp), vm.noticeGlyph)

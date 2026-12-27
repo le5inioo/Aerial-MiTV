@@ -9,6 +9,7 @@ import android.view.KeyEvent
 import android.widget.Toast
 import android.view.SurfaceHolder
 import android.view.SurfaceView
+import androidx.compose.ui.res.stringResource
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
@@ -38,6 +39,7 @@ import androidx.compose.foundation.text.BasicText
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -168,7 +170,7 @@ fun Screensaver(visible: Boolean, apps: List<AppEntry>, now: LocalDateTime, skip
                 ScreensaverMode.Videos -> if (videosFailed) PhotoSaver(now, skips.steps) else VideoSaver(
                     now, skips.steps, onUnavailable = { videosFailed = true }, only = Wallpapers.screensaverVideo,
                 )
-                ScreensaverMode.Emby -> if (embyFailed || !Emby.configured()) PhotoSaver(now, skips.steps) else EmbySaver(
+                ScreensaverMode.Emby -> if (embyFailed || !Emby.configured(wallpaper = false)) PhotoSaver(now, skips.steps) else EmbySaver(
                     now, skips, onUnavailable = { embyFailed = true },
                 )
             }
@@ -183,23 +185,62 @@ fun Screensaver(visible: Boolean, apps: List<AppEntry>, now: LocalDateTime, skip
  * wants one key only, right for the next (2026-11-14).
  *
  * On the Emby screensaver Enter plays the film on screen and a long Enter bans it instead (the
- * owner, 2026-12-15). The film's own Emby item and connection are kept beside the frame
- * ([embyNow]), not read from the shared current item, so another deal cannot change what Enter
- * plays or bans.
+ * owner, 2026-12-15). A right short-press steps to the next film; hold it and the current film's
+ * backdrop swaps to its next TMDB still (the owner, 2026-12-22). The film's own Emby item and
+ * connection are kept beside the frame ([embyNow]), not read from the shared current item, so
+ * another deal cannot change what Enter plays or bans.
  */
 class ScreensaverSkips {
     private val flow = MutableSharedFlow<Int>(extraBufferCapacity = 8)
     val steps: SharedFlow<Int> get() = flow
 
+    /** Emits when a long right press swaps the backdrop; the Emby saver redraws its frame. */
+    private val backdropFlow = MutableSharedFlow<Int>(extraBufferCapacity = 4)
+    val backdropSteps: SharedFlow<Int> get() = backdropFlow
+
     /** The Emby screensaver's film on screen right now; null while that saver is not up. */
     @Volatile
     var embyNow: SaverFilm? = null
+
+    /** The one-time backdrop-swap tip is up: keys belong to the tip, not to the saver. */
+    @Volatile
+    var hintShowing = false
+    private val hintClosed = MutableSharedFlow<Int>(extraBufferCapacity = 2)
+    val hintCloses: SharedFlow<Int> get() = hintClosed
+    /** The confirm key whose key-up must be swallowed after acknowledging the tip. */
+    private var hintAckKey = -1
+
+    /**
+     * Consumes every key while the one-time tip is up; OK acknowledges it, and the matching key-up
+     * is swallowed so acknowledging does not also wake the screensaver. Called from MainActivity /
+     * AerialDream before normal key dispatch (the owner, 2026-12-23).
+     */
+    fun onHintKey(event: KeyEvent): Boolean {
+        if (hintAckKey == event.keyCode && event.action == KeyEvent.ACTION_UP) {
+            hintAckKey = -1
+            return true
+        }
+        if (!hintShowing) return false
+        if (event.action == KeyEvent.ACTION_DOWN && isConfirmKey(event.keyCode)) acknowledgeHint()
+        return true
+    }
+
+    /** Remembers the acknowledgement once, on disk, and lets the tip close. */
+    fun acknowledgeHint() {
+        hintShowing = false
+        Wallpapers.saverSwapHintAck()
+        hintClosed.tryEmit(1)
+    }
 
     private val handler = Handler(Looper.getMainLooper())
     /** An Enter press the Emby saver took: still down, already became a ban, and where toast goes. */
     private var confirmDown = false
     private var confirmBanned = false
     private var confirmContext: Context? = null
+
+    /** A right press: whether it is still down and whether it already became a backdrop swap. */
+    private var rightDown = false
+    private var rightCycled = false
 
     private val confirmHeld = Runnable {
         val film = embyNow
@@ -209,11 +250,41 @@ class ScreensaverSkips {
         ban(ctx, film)
     }
 
+    private val rightHeld = Runnable {
+        if (!rightDown) return@Runnable
+        rightCycled = true
+        // A hold means "swap the backdrop" for both TMDB and Emby library films; elsewhere (or
+        // when the film has only one still) fall back to the ordinary step so the key stays alive.
+        if (embyNow == null) { flow.tryEmit(1); return@Runnable }
+        // cycleBackdrop downloads and rewrites the picture file, so keep it off the main thread.
+        Thread {
+            if (Emby.cycleBackdrop(wallpaper = false)) backdropFlow.tryEmit(1) else flow.tryEmit(1)
+        }.start()
+    }
+
     /** [SaverKey.NONE]: not ours, the host wakes the TV or steps; [TAKEN]: consumed; [PLAYED]: a film was handed to its app. */
     fun onKey(event: KeyEvent, context: Context): SaverKey {
+        if (hintShowing) return SaverKey.TAKEN
         if (event.keyCode == KeyEvent.KEYCODE_DPAD_RIGHT) {
             if (Wallpapers.screensaver == ScreensaverMode.FlipClock) return SaverKey.NONE
-            if (event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0) flow.tryEmit(1)
+            // Right short-press steps to the next film; hold for the swap-to-next-backdrop.
+            // Stepping moved to key-up so a held key can become a swap instead (the owner, 2026-12-22).
+            when (event.action) {
+                KeyEvent.ACTION_DOWN -> if (event.repeatCount == 0) {
+                    rightDown = true
+                    rightCycled = false
+                    handler.removeCallbacks(rightHeld)
+                    handler.postDelayed(rightHeld, BAN_HOLD_MS)
+                }
+                KeyEvent.ACTION_UP -> {
+                    if (!rightDown) return SaverKey.NONE
+                    handler.removeCallbacks(rightHeld)
+                    rightDown = false
+                    if (!rightCycled) flow.tryEmit(1)
+                    rightCycled = false
+                }
+                else -> { if (!rightDown) return SaverKey.NONE }
+            }
             return SaverKey.TAKEN
         }
         // Enter plays or bans only on the Emby saver, and only while a film is really on screen
@@ -235,7 +306,7 @@ class ScreensaverSkips {
                     return SaverKey.TAKEN
                 }
                 val film = embyNow ?: return SaverKey.TAKEN
-                return if (play(context, film)) SaverKey.PLAYED else SaverKey.TAKEN
+                return play(context, film)
             }
             else -> {
                 if (!confirmDown) return SaverKey.NONE
@@ -245,21 +316,46 @@ class ScreensaverSkips {
         return SaverKey.TAKEN
     }
 
-    /** Forgets an Enter press under way: the screensaver ended before the key was lifted. */
+    /** Forgets an Enter or right press under way: the screensaver ended before the key was lifted. */
     fun cancel() {
         handler.removeCallbacks(confirmHeld)
+        handler.removeCallbacks(rightHeld)
         confirmDown = false
         confirmBanned = false
         confirmContext = null
+        rightDown = false
+        rightCycled = false
+        hintShowing = false
+        hintAckKey = -1
     }
 
-    private fun play(context: Context, film: SaverFilm): Boolean {
-        val ok = Emby.play(context, film.id, film.conn)
-        if (!ok) {
-            DiagLog.i("emby saver: no player for ${film.id}")
-            Toast.makeText(context, R.string.emby_play_unavailable, Toast.LENGTH_SHORT).show()
+    /**
+     * Enter on the film on screen. A local Emby item plays synchronously (no lookup). A TMDB film
+     * has no video of its own: playSmart searches the local library then Douban on a background
+     * thread, so the saver steps aside at once and the player opens when ready. A failure reports
+     * one short bubble back on the main thread; the details stay in the log.
+     */
+    private fun play(context: Context, film: SaverFilm): SaverKey {
+        if (Emby.isLocalPlayable(film.conn)) {
+            val ok = Emby.playSmart(context, film.id, film.conn, film.name)
+            if (!ok) {
+                DiagLog.i("emby saver: no player for ${film.id}")
+                Toast.makeText(context, R.string.emby_play_unavailable, Toast.LENGTH_SHORT).show()
+                return SaverKey.TAKEN
+            }
+            return SaverKey.PLAYED
         }
-        return ok
+        val ctx = context.applicationContext
+        Thread {
+            val ok = Emby.playSmart(ctx, film.id, film.conn, film.name)
+            if (!ok) {
+                DiagLog.i("emby saver: no playable source for ${film.name}")
+                handler.post {
+                    Toast.makeText(ctx, R.string.emby_play_unavailable, Toast.LENGTH_SHORT).show()
+                }
+            }
+        }.start()
+        return SaverKey.PLAYED
     }
 
     private fun ban(context: Context, film: SaverFilm) {
@@ -798,7 +894,8 @@ private val DECODER_ERRORS = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED..P
 
 /**
  * The owner's image host as a screensaver (Personalize → My Image Host): one picture at a time, a
- * new one fetched every twenty seconds — the host answers each request with a different picture.
+ * new one fetched at the interval chosen in its settings — the host answers each request with a
+ * different picture.
  * Left and right ask for the next one at once. A fetch that fails keeps the picture on screen and
  * tries again, so a host that went away leaves a still rather than a black screen.
  */
@@ -808,6 +905,8 @@ private fun WebHostSaver(now: LocalDateTime, steps: SharedFlow<Int>, onUnavailab
     var picture by remember { mutableStateOf<ImageBitmap?>(null) }
     var round by remember { mutableIntStateOf(0) }
     var failures by remember { mutableIntStateOf(0) }
+    val refreshSec = Wallpapers.webHostRefreshSeconds(wallpaper = false)
+    val refreshVer by Wallpapers.webHostRefreshVersionState.collectAsState()
     LaunchedEffect(round) {
         val next = withContext(Dispatchers.IO) { fetchHostPicture(Wallpapers.nextWebHostSaverUrl()) }
         if (next != null) {
@@ -819,7 +918,10 @@ private fun WebHostSaver(now: LocalDateTime, steps: SharedFlow<Int>, onUnavailab
             // A host that is off or on another network: the photos, rather than a black screen.
             if (failures >= 3) onUnavailable()
         }
-        delay(HOST_SLIDE_MS)
+    }
+    LaunchedEffect(round, refreshSec, refreshVer) {
+        delay(refreshSec * 1000L)
+        DiagLog.i("webhost screensaver tick sec=$refreshSec")
         round++
     }
     LaunchedEffect(steps) { steps.collect { round++ } }
@@ -835,9 +937,6 @@ private fun WebHostSaver(now: LocalDateTime, steps: SharedFlow<Int>, onUnavailab
     // The host's address stays off the screen: the label shows the time only.
     Labels(null, now)
 }
-
-/** How long one picture from the image host stays up before the next is asked for. */
-private const val HOST_SLIDE_MS = 20_000L
 
 /** One picture from [url], decoded to the screen's size; null when the host does not answer. */
 private fun fetchHostPicture(url: String): ImageBitmap? = runCatching {
@@ -861,8 +960,6 @@ private fun fetchHostPicture(url: String): ImageBitmap? = runCatching {
     }
 }.getOrNull()
 
-/** How long one film from the media library stays up before the next is dealt (the owner, 2026-12-14). */
-private const val EMBY_SLIDE_MS = 30_000L
 
 /** One dealt film's picture and its details, kept together so the caption never lags the picture. */
 private data class EmbyFrame(
@@ -888,16 +985,18 @@ private fun EmbySaver(now: LocalDateTime, skips: ScreensaverSkips, onUnavailable
     // Keep the last few films out of the draw so a skip does not show the one just left. Emby's
     // own pool already avoids the film currently dealt, this adds a short memory on top.
     val recent = remember { ArrayDeque<String>() }
+    val refreshSec = Emby.refreshSeconds(wallpaper = false)
+    val refreshVer by Emby.refreshVersionState.collectAsState()
 
     LaunchedEffect(round) {
         val next = withContext(Dispatchers.IO) {
-            val pool = Emby.drawPicks(12)
+            val pool = Emby.drawPicks(12, wallpaper = false)
             val cur = Emby.currentItem()
             val pick = pool.firstOrNull { it.id != cur && it.id !in recent }
                 ?: pool.firstOrNull { it.id != cur }
                 ?: pool.firstOrNull()
                 ?: return@withContext null
-            if (!Emby.stage(pick)) return@withContext null
+            if (!Emby.stage(pick, wallpaper = false)) return@withContext null
             val bmp = Emby.picture(Wallpapers.screenW, Wallpapers.screenH)
                 ?: return@withContext null
             val logo = if (Emby.nameMode() == "logo") Emby.logo(640, 320)?.asImageBitmap() else null
@@ -920,23 +1019,43 @@ private fun EmbySaver(now: LocalDateTime, skips: ScreensaverSkips, onUnavailable
             DiagLog.i("emby screensaver: no film ($failures)")
             if (failures >= 3) onUnavailable()
         }
-        delay(EMBY_SLIDE_MS)
+    }
+    LaunchedEffect(round, refreshSec, refreshVer) {
+        delay(refreshSec * 1000L)
+        DiagLog.i("emby screensaver tick sec=$refreshSec")
         round++
     }
     LaunchedEffect(steps) { steps.collect { round++ } }
+    // A long right press swapped the picture file underneath us. Re-decode it into the frame
+    // in place: same film, same details, only the backdrop image changes (the owner, 2026-12-22).
+    LaunchedEffect(skips.backdropSteps) {
+        skips.backdropSteps.collect {
+            val shown = frame ?: return@collect
+            val bmp = withContext(Dispatchers.IO) {
+                Emby.picture(Wallpapers.screenW, Wallpapers.screenH)
+            } ?: return@collect
+            frame = shown.copy(image = bmp.asImageBitmap())
+        }
+    }
 
     AnimatedContent(
         targetState = frame,
         transitionSpec = {
-            (
-                slideInHorizontally(
-                    initialOffsetX = { width -> width },
-                    animationSpec = tween(900, easing = Motion.EaseOut),
-                ) togetherWith slideOutHorizontally(
-                    targetOffsetX = { width -> -width },
-                    animationSpec = tween(900, easing = Motion.EaseOut),
-                )
-            ).using(null)
+            // Swapping the backdrop keeps the same film id: cross-fade in place, no slide. Moving
+            // to another film changes the id: the old one slides off to the left as before.
+            if (initialState?.id == targetState?.id) {
+                (fadeIn(tween(350)) togetherWith fadeOut(tween(350))).using(null)
+            } else {
+                (
+                    slideInHorizontally(
+                        initialOffsetX = { width -> width },
+                        animationSpec = tween(900, easing = Motion.EaseOut),
+                    ) togetherWith slideOutHorizontally(
+                        targetOffsetX = { width -> -width },
+                        animationSpec = tween(900, easing = Motion.EaseOut),
+                    )
+                ).using(null)
+            }
         },
         modifier = Modifier.fillMaxSize(),
         label = "emby-saver",
@@ -958,6 +1077,24 @@ private fun EmbySaver(now: LocalDateTime, skips: ScreensaverSkips, onUnavailable
     val onScreen = shown?.let { SaverFilm(it.id, it.conn, it.name) }
     SideEffect { skips.embyNow = onScreen }
     DisposableEffect(Unit) { onDispose { skips.embyNow = null } }
+    // One-time tip on the first media-library screensaver run (the owner, 2026-12-23).
+    var showSwapHint by remember { mutableStateOf(false) }
+    LaunchedEffect(frame != null) {
+        if (frame != null && Wallpapers.saverSwapHintNeeded()) {
+            skips.hintShowing = true
+            showSwapHint = true
+        }
+    }
+    LaunchedEffect(skips.hintCloses) {
+        skips.hintCloses.collect { showSwapHint = false }
+    }
+    DisposableEffect(Unit) { onDispose { skips.hintShowing = false } }
+    if (showSwapHint) {
+        SwapHint(
+            text = stringResource(R.string.emby_swap_hint_saver),
+            onAck = { skips.acknowledgeHint() },
+        )
+    }
 }
 
 /**

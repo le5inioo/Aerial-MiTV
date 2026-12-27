@@ -8,15 +8,22 @@ import android.net.Uri
 import android.graphics.BitmapFactory
 import android.util.Log
 import androidx.core.content.edit
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import app.orchard.tv.R
 import app.orchard.tv.system.DiagLog
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.net.URLEncoder
+import java.security.MessageDigest
 import java.util.Locale
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 
 /**
  * The owner's Emby library as a wallpaper: one film's backdrop each time Home comes back. Several
@@ -31,8 +38,34 @@ object Emby {
     private const val TAG = "AerialEmby"
     private const val PREFS = "emby"
 
+    /** A connection's source: the owner's own server, or the built-in TMDB trending source. */
+    const val KIND_EMBY = "emby"
+    const val KIND_TMDB = "tmdb"
+    private val SOURCE_KINDS = setOf(KIND_EMBY, KIND_TMDB)
+    /** Reserved ID of the built-in TMDB source; always pinned to the top of the phone list. */
+    const val TMDB_ID = "tmdb"
+
+    /** TMDB v3 endpoints and image CDN, no proxy (the TV is on a mainland network). */
+    private const val TMDB_API = "https://api.themoviedb.org/3"
+    /** Backdrops at 1280 and logos at 500 are sharp enough on a TV and far smaller than originals. */
+    private const val TMDB_IMG = "https://image.tmdb.org/t/p/w1280"
+    private const val TMDB_LOGO = "https://image.tmdb.org/t/p/w500"
+    /** Full-resolution backdrop, fetched in the background to upgrade the low-res cache slot. */
+    private const val TMDB_HD = "https://image.tmdb.org/t/p/original"
+    /** Public source lists are kept a while so one deal does not refetch twenty film details. */
+    private const val PUBLIC_TTL = 15 * 60_000L
+    /** Disk cache of the current trending images; it mirrors the list, so a dropped title is removed. */
+    private const val IMG_CACHE_DIR = "tmdb-img-cache"
+    /** Overall budget for the parallel TMDB detail pass, so a slow source never freezes the UI. */
+    private const val DETAIL_TOTAL_MS = 8_000L
+    /** Whether a TMDB film has a local copy, cached per film id so the play button never re-lists
+     * every local library on each recomposition. Cleared with the public source cache. */
+    private val localCopyCache = java.util.concurrent.ConcurrentHashMap<String, Boolean>()
+
     /** A backdrop at 1920 wide is about 0.2-1 MB; 16 MB is far past any real one. */
     private const val MAX_BYTES = 16L * 1024 * 1024
+    /** Original-resolution backdrops can be larger; allow headroom for the HD cache slot. */
+    private const val HD_MAX_BYTES = 40L * 1024 * 1024
 
     /** A trailer is short already; this only caps one that goes on. */
     private const val TRAILER_MS = 90_000L
@@ -40,8 +73,27 @@ object Emby {
     /** How long the wallpaper must be left alone before a trailer starts (owner, 2026-12-12). */
     const val TRAILER_QUIET_MS = 20_000L
 
-    private const val CONNECT_MS = 4_000
-    private const val READ_MS = 10_000
+    /** Refresh intervals offered on the TV for both the wallpaper and the screensaver, in seconds. */
+    val REFRESH_CHOICES = listOf(10, 20, 30, 60)
+    private const val DEFAULT_REFRESH_SEC = 30
+    /** Wallpaper and screensaver keep their own film sources and refresh interval. */
+    private fun sideKey(wallpaper: Boolean, base: String): String =
+        if (wallpaper) "${base}_wallpaper" else "${base}_saver"
+    /** Bumped whenever either side's refresh interval changes; Compose timers key on it. */
+    private val refreshVersion = MutableStateFlow(0L)
+    val refreshVersionState: StateFlow<Long> get() = refreshVersion
+
+    private const val CONNECT_MS = 2_500
+    private const val READ_MS = 6_000
+
+    /**
+     * Serializes background deals / stages / draws without ever holding the singleton monitor
+     * that Home's main thread uses for quick state reads. A slow TMDB request must never block
+     * a key event (ANR), so all network and image work lives behind this lock, not @Synchronized.
+     */
+    private val ioLock = Any()
+    /** Guards the Emby auth token refresh, which itself makes a network call. */
+    private val tokenLock = Any()
 
     private lateinit var app: Context
     private val prefs by lazy { app.getSharedPreferences(PREFS, Context.MODE_PRIVATE) }
@@ -60,6 +112,21 @@ object Emby {
     private val nextPictureFile by lazy { File(app.filesDir, "emby-next.jpg") }
     private val nextLogoFile by lazy { File(app.filesDir, "emby-next-logo.png") }
     private val nextInfoFile by lazy { File(app.filesDir, "emby-next-info.json") }
+
+    /** Disk cache for TMDB images, keyed by a hash of the full URL. A settings change clears it. */
+    private val imgCacheDir by lazy { File(app.filesDir, IMG_CACHE_DIR) }
+    private fun cachedImageFile(address: String): File =
+        File(imgCacheDir, cacheKey(address) + ".img")
+    /** The HD slot for a backdrop: same film, original resolution. Runtime prefers this over [cachedImageFile]. */
+    private fun cachedHdFile(address: String): File =
+        File(imgCacheDir, cacheKey(address) + ".hd.img")
+    private fun cacheKey(address: String): String = MessageDigest.getInstance("MD5")
+        .digest(address.toByteArray(Charsets.UTF_8))
+        .joinToString("") { "%02x".format(it) }
+
+    /** True only for TMDB CDN images — Emby pictures are already on the LAN and need no cache. */
+    private fun cacheableImage(address: String): Boolean =
+        address.startsWith(TMDB_IMG) || address.startsWith(TMDB_LOGO)
 
     private val IMAGE_KINDS = setOf("fanart", "thumb")
 
@@ -369,16 +436,22 @@ object Emby {
     var lastError: String? = null
         private set
 
-    /** One "server + account" connection, as shown and edited on the phone page. */
+    /**
+     * One source as shown and edited on the phone page. Emby needs an address + account; the
+     * built-in TMDB source needs only an API key in [user]. [kind] defaults to Emby so old saved
+     * connections keep working.
+     */
     data class Conn(
         val id: String,
         val name: String,
         val base: String,
         val user: String,
         val password: String,
-        val libs: Set<String> = emptySet()
+        val libs: Set<String> = emptySet(),
+        val kind: String = KIND_EMBY
     ) {
-        fun usable(): Boolean = base.isNotBlank() && user.isNotBlank() && password.isNotBlank()
+        fun usable(): Boolean = if (kind == KIND_TMDB) user.isNotBlank()
+            else base.isNotBlank() && user.isNotBlank() && password.isNotBlank()
     }
 
     fun init(context: Context) {
@@ -421,15 +494,20 @@ object Emby {
         DiagLog.i("emby: migrated ${out.length()} connection(s), API key data removed")
     }
 
-    /** All saved connections, in the order they were added. */
+    /** All saved connections. The built-in TMDB source is always present, pinned to the top. */
     fun all(): List<Conn> {
         val text = prefs.getString("conns", null).orEmpty()
-        if (text.isBlank()) return emptyList()
-        val arr = runCatching { JSONArray(text) }.getOrNull() ?: return emptyList()
-        return (0 until arr.length()).mapNotNull { i ->
+        val arr = if (text.isBlank()) JSONArray()
+                  else runCatching { JSONArray(text) }.getOrNull() ?: JSONArray()
+        val parsed = (0 until arr.length()).mapNotNull { i ->
             val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            val storedKind = o.optString("kind", KIND_EMBY)
+            if (storedKind == "douban") return@mapNotNull null   // source removed 2026-12-22
+            val kind = storedKind.takeIf { it in SOURCE_KINDS } ?: KIND_EMBY
             val id = o.optString("id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
-            val base = o.optString("base").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+            // Emby needs an address; TMDB keeps its key in "user" and needs none.
+            val base = o.optString("base")
+            if (kind == KIND_EMBY && base.isBlank()) return@mapNotNull null
             val picked = o.optJSONArray("libs")?.let { a ->
                 (0 until a.length()).mapNotNull { a.optString(it).takeIf { s -> s.isNotBlank() } }
             }.orEmpty().toSet()
@@ -438,50 +516,96 @@ object Emby {
             // A name equal to the user name was auto-filled by an earlier build, meaning "not
             // typed". Keep it blank so the phone page falls back to the address (owner, 2026-12-11).
             val name = storedName.takeIf { it.isNotBlank() && it != user }.orEmpty()
-            Conn(id, name, base, user, o.optString("password"), picked)
+            Conn(id, name, base, user, o.optString("password"), picked, kind)
         }
+        // Normalise any earlier TMDB entry onto the reserved ID and keep its key; otherwise
+        // create an empty built-in one. Either way it is the first row on the phone list.
+        val savedTmdb = parsed.firstOrNull { it.kind == KIND_TMDB }
+        val fixed = savedTmdb?.copy(id = TMDB_ID, name = "", base = "", kind = KIND_TMDB)
+            ?: Conn(TMDB_ID, "", "", "", "", emptySet(), KIND_TMDB)
+        return listOf(fixed) + parsed.filterNot { it.kind == KIND_TMDB }
     }
 
     /**
      * Connections whose films may be dealt, as a set: the owner wants Hemby and HEMBY2 ticked at
-     * the same time. A phone built before this change has one id in "active"; that is carried into
-     * the new "actives" set on first read. An explicit empty set means none are enabled.
+     * the same time. Wallpaper and screensaver each keep their own set; a phone or build from
+     * before the split has one shared "actives" (or "active"), carried into both sides on first
+     * read. An explicit empty set means none are enabled.
      */
     @Synchronized
-    fun activeIds(): Set<String> {
-        val text = prefs.getString("actives", null)
-        if (text == null) {
+    fun activeIds(wallpaper: Boolean = true): Set<String> {
+        val key = sideKey(wallpaper, "actives")
+        val text = prefs.getString(key, null)
+        val raw: Set<String> = if (text == null) {
+            val legacy = prefs.getString("actives", null)
             val old = prefs.getString("active", null).orEmpty()
-            val ids = if (old.isNotBlank()) setOf(old)
-                      else all().firstOrNull()?.let { setOf(it.id) }.orEmpty()
-            prefs.edit { putString("actives", JSONArray(ids.toList()).toString()) }
-            return ids
+            // Default to the first usable source; the built-in TMDB row has no key until the
+            // owner fills one in, so it must not be silently enabled ahead of a real server.
+            val ids = when {
+                !legacy.isNullOrBlank() -> runCatching { JSONArray(legacy) }.getOrNull()
+                    ?.let { arr -> (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet() }
+                    ?: emptySet()
+                old.isNotBlank() -> setOf(old)
+                else -> all().firstOrNull { it.usable() }?.let { setOf(it.id) }.orEmpty()
+            }
+            prefs.edit { putString(key, JSONArray(ids.toList()).toString()) }
+            ids
+        } else {
+            val arr = runCatching { JSONArray(text) }.getOrNull() ?: return emptySet()
+            (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
         }
-        val arr = runCatching { JSONArray(text) }.getOrNull() ?: return emptySet()
-        return (0 until arr.length()).mapNotNull { arr.optString(it).takeIf { s -> s.isNotBlank() } }.toSet()
+        // Drop ids of connections that were later deleted: a stale id used to occupy one of the
+        // "keep at least one" slots and made the on-screen ticks disagree with the real sources.
+        val known = all().map { it.id }.toSet()
+        val clean = raw.intersect(known)
+        if (clean != raw) prefs.edit { putString(key, JSONArray(clean.toList()).toString()) }
+        return clean
     }
 
     /** Every enabled, usable connection; the wallpaper pool is their films together. */
-    fun actives(): List<Conn> = all().filter { it.id in activeIds() && it.usable() }
+    fun actives(wallpaper: Boolean = true): List<Conn> =
+        all().filter { it.id in activeIds(wallpaper) && it.usable() }
 
-    fun activeId(): String = actives().firstOrNull()?.id.orEmpty()
+    fun activeId(wallpaper: Boolean = true): String = actives(wallpaper).firstOrNull()?.id.orEmpty()
 
     /** Kept for callers that only need one source. */
-    fun active(): Conn? = actives().firstOrNull()
+    fun active(wallpaper: Boolean = true): Conn? = actives(wallpaper).firstOrNull()
 
-    fun configured(): Boolean = actives().isNotEmpty()
+    fun configured(wallpaper: Boolean = true): Boolean = actives(wallpaper).isNotEmpty()
 
     /** Library picks across the enabled connections; empty means every library. */
-    fun pickedLibs(): Set<String> = actives().flatMap { it.libs }.toSet()
+    fun pickedLibs(wallpaper: Boolean = true): Set<String> = actives(wallpaper).flatMap { it.libs }.toSet()
 
-    /** Ticks one connection on or off; other ticks stay as they are. */
+    /** Ticks one connection on or off for one side; other ticks stay as they are. */
     @Synchronized
-    fun setActive(id: String, on: Boolean): Boolean {
+    fun setActive(id: String, on: Boolean, wallpaper: Boolean = true): Boolean {
         if (all().none { it.id == id }) return false
-        val ids = activeIds().toMutableSet()
+        val key = sideKey(wallpaper, "actives")
+        val ids = activeIds(wallpaper).toMutableSet()
         if (on) ids += id else ids -= id
-        prefs.edit { putString("actives", JSONArray(ids.toList()).toString()) }
+        prefs.edit { putString(key, JSONArray(ids.toList()).toString()) }
+        pool(wallpaper).reset()
         clearPicture()
+        return true
+    }
+
+    /** How often one side turns to the next film, in seconds. */
+    @Synchronized
+    fun refreshSeconds(wallpaper: Boolean = true): Int {
+        val key = sideKey(wallpaper, "emby_refresh_sec")
+        val sec = if (prefs.contains(key)) prefs.getInt(key, DEFAULT_REFRESH_SEC)
+                  else prefs.getInt("emby_refresh_sec", DEFAULT_REFRESH_SEC)
+        return if (sec in REFRESH_CHOICES) sec else DEFAULT_REFRESH_SEC
+    }
+
+    fun refreshMs(wallpaper: Boolean = true): Long = refreshSeconds(wallpaper) * 1000L
+
+    @Synchronized
+    fun setRefreshSeconds(sec: Int, wallpaper: Boolean = true): Boolean {
+        if (sec !in REFRESH_CHOICES) return false
+        if (refreshSeconds(wallpaper) == sec) return false
+        prefs.edit { putInt(sideKey(wallpaper, "emby_refresh_sec"), sec) }
+        refreshVersion.value += 1
         return true
     }
 
@@ -492,21 +616,34 @@ object Emby {
         rawUrl: String,
         rawUser: String,
         rawPassword: String,
-        libs: Set<String>
+        libs: Set<String>,
+        rawKind: String = KIND_EMBY
     ): Conn? {
-        val base = normalize(rawUrl) ?: return null
+        val kind = rawKind.takeIf { it in SOURCE_KINDS } ?: return null
+        // Emby needs a normalised address; TMDB keeps its key in "user" and needs no address.
+        // Only Emby normalises (a bare API key must not gain "http://").
+        val base = if (kind == KIND_EMBY) (normalize(rawUrl) ?: return null) else ""
         val user = rawUser.trim()
-        val id = rawId.trim().ifBlank { "c${System.currentTimeMillis()}" }
+        // The built-in TMDB source always uses the reserved ID and has no editable name.
+        val id = if (kind == KIND_TMDB) TMDB_ID
+                 else rawId.trim().ifBlank { "c${System.currentTimeMillis()}" }
         val previous = all().firstOrNull { it.id == id }
         return Conn(
             id,
-            rawName.trim(),
+            if (kind == KIND_TMDB) "" else rawName.trim(),
             base,
             user,
             rawPassword.ifBlank { previous?.password.orEmpty() },
-            libs
+            if (kind == KIND_TMDB) emptySet() else libs,
+            kind
         )
     }
+
+    /** A short name for the source, shown on the phone list and in diagnostics. */
+    fun label(c: Conn): String = if (c.kind == KIND_TMDB) "TMDB" else "Emby"
+
+    /** A source's films cannot be handed to a video player (they are wallpaper stills only). */
+    fun playable(c: Conn): Boolean = c.kind == KIND_EMBY
 
     /** A library offered by the server: its ID for ParentId, its name and film count for the phone. */
     class Lib(val id: String, val name: String, val count: Int = 0)
@@ -605,6 +742,8 @@ object Emby {
         val editor = prefs.edit()
         all().forEach { editor.remove("totalAt_${it.id}") }
         editor.apply()
+        publicPool = emptyList()
+        publicPoolKey = ""
     }
 
     /**
@@ -613,18 +752,25 @@ object Emby {
      * picture so it goes away.
      */
     @Synchronized
-    fun addBan(name: String, id: String, tmdb: String): Boolean {
+    fun addBan(name: String, id: String, tmdb: String, keepPicture: Boolean = false): Boolean {
         val b = Ban(name.trim(), id.trim(), tmdb.trim())
         if (!b.filled()) return false
         val list = bans().toMutableList()
         if (list.any { it.key() == b.key() }) return true
         list.add(0, b)
         saveBans(list)
-        // Rebuild the deal pool so a fresh five cannot draw the film just banned from the
-        // sixty-second cache. Without this, Home's dots shrank to one after a ban (2026-12-13).
-        pickPoolAt = 0L
-        pickPool = emptyList()
-        clearPicture()
+        if (keepPicture) {
+            // Only drop the banned film from the cached dot pool: the other four dots stay put
+            // while the caller swaps in one replacement (the owner, 2026-12-23).
+            pickPools.forEach { p ->
+                p.films = p.films.filterNot { pick -> list.any { matches(it, pick.name, pick.id, "") } }
+            }
+        } else {
+            // Rebuild the deal pool so a fresh five cannot draw the film just banned from the
+            // sixty-second cache. Without this, Home's dots shrank to one after a ban (2026-12-13).
+            pickPools.forEach { it.reset() }
+            clearPicture()
+        }
         DiagLog.i("emby: banned ${b.label()}")
         return true
     }
@@ -659,6 +805,7 @@ object Emby {
         val rules = bans()
         val found = LinkedHashMap<String, SearchHit>()
         for (c in all()) {
+            if (!playable(c)) continue   // TMDB is wallpaper-only; not searchable here
             if (!c.usable()) continue
             val scope: List<String?> = if (c.libs.isEmpty()) listOf(null) else c.libs.toList()
             for (parent in scope) {
@@ -693,29 +840,51 @@ object Emby {
     fun upsert(c: Conn, makeActive: Boolean = true): Boolean {
         if (!c.usable()) return false
         val list = all().filter { it.id != c.id } + c
-        val ids = activeIds().toMutableSet()
-        if (makeActive || ids.isEmpty()) ids += c.id
+        val wallpaperIds = activeIds(true).toMutableSet()
+        val saverIds = activeIds(false).toMutableSet()
+        if (makeActive || wallpaperIds.isEmpty()) wallpaperIds += c.id
+        if (makeActive || saverIds.isEmpty()) saverIds += c.id
         prefs.edit {
             putString("conns", encode(list))
-            putString("actives", JSONArray(ids.toList()).toString())
+            putString(sideKey(true, "actives"), JSONArray(wallpaperIds.toList()).toString())
+            putString(sideKey(false, "actives"), JSONArray(saverIds.toList()).toString())
         }
         invalidateCounts()
         return true
     }
 
-    /** Removes a connection and everything cached for it. */
+    /** Removes a connection and everything cached for it. The built-in TMDB row cannot be removed. */
     @Synchronized
     fun remove(id: String) {
-        val wasActive = id in activeIds()
+        if (id == TMDB_ID) return
+        val wasActive = id in activeIds(true) || id in activeIds(false)
         val list = all().filter { it.id != id }
-        val ids = activeIds() - id
+        val wallpaperIds = activeIds(true) - id
+        val saverIds = activeIds(false) - id
         prefs.edit {
             putString("conns", encode(list))
-            putString("actives", JSONArray(ids.toList()).toString())
+            putString(sideKey(true, "actives"), JSONArray(wallpaperIds.toList()).toString())
+            putString(sideKey(false, "actives"), JSONArray(saverIds.toList()).toString())
             remove("token_$id"); remove("userId_$id")
         }
         tokens.remove(id)
         userIds.remove(id)
+        invalidateCounts()
+        if (wasActive) clearPicture()
+    }
+
+    /** Clears the built-in TMDB API key: drops the saved entry and disables the row. */
+    @Synchronized
+    fun clearTmdbKey() {
+        val wasActive = TMDB_ID in activeIds(true) || TMDB_ID in activeIds(false)
+        val list = all().filterNot { it.id == TMDB_ID }
+        val wallpaperIds = activeIds(true) - TMDB_ID
+        val saverIds = activeIds(false) - TMDB_ID
+        prefs.edit {
+            putString("conns", encode(list))
+            putString(sideKey(true, "actives"), JSONArray(wallpaperIds.toList()).toString())
+            putString(sideKey(false, "actives"), JSONArray(saverIds.toList()).toString())
+        }
         invalidateCounts()
         if (wasActive) clearPicture()
     }
@@ -728,7 +897,8 @@ object Emby {
                 .put("base", it.base)
                 .put("user", it.user)
                 .put("password", it.password)
-                .put("libs", JSONArray(it.libs.toList())))
+                .put("libs", JSONArray(it.libs.toList()))
+                .put("kind", it.kind))
         }
     }.toString()
 
@@ -742,8 +912,24 @@ object Emby {
             remove("filmInfo")
             remove("currentItem")
             remove("currentConn")
+            remove("currentItemImageUrl"); remove("currentItemLogoUrl")
         }
+        publicPool = emptyList()   // a settings change must refetch the public list
+        publicPoolKey = ""
+        localCopyCache.clear()
     }
+
+    /** Empties the TMDB image disk cache; the next list refresh fetches the images again. */
+    @Synchronized
+    fun clearImageCache() {
+        imgCacheDir.listFiles()?.forEach { it.delete() }
+        publicPool = emptyList()
+        publicPoolKey = ""
+        localCopyCache.clear()
+    }
+
+    /** How many images are currently kept in the TMDB disk cache. */
+    fun imageCacheCount(): Int = imgCacheDir.listFiles()?.count { it.isFile } ?: 0
 
     /**
      * Hands the film behind the current wallpaper to an Emby app; the app must already be signed
@@ -765,6 +951,8 @@ object Emby {
      */
     fun play(context: Context, item: String, connId: String): Boolean {
         if (item.isBlank() || connId.isBlank()) return false
+        // A public source is a wallpaper still with no Emby item to hand to a player.
+        if (all().firstOrNull { it.id == connId }?.let { !playable(it) } == true) return false
         val sid = prefs.getString("serverId_$connId", null).orEmpty()
         val pm = context.packageManager
 
@@ -843,6 +1031,181 @@ object Emby {
     }
 
     /**
+     * The play button / screensaver Enter for a TMDB film, which has no video of its own. First
+     * look for the same title in the owner's local Emby libraries (matched by TMDB id, then title)
+     * and play that through the normal path; when there is no local copy, fall back to a trailer
+     * found on Douban (a direct mp4 from doubanio.com, with Chinese subtitles). Both are blocking:
+     * call off the main thread. Only the details stay in the log; the caller shows one short toast.
+     */
+    /** True when a connection is a local Emby library (play synchronously, no network lookup). */
+    fun isLocalPlayable(connId: String): Boolean =
+        all().firstOrNull { it.id == connId }?.let { playable(it) && it.usable() } == true
+
+    /** Play the film currently on the wallpaper; reads its item, connection and title from prefs. */
+    fun playSmart(context: Context): Boolean {
+        val item = currentItem()
+        val connId = prefs.getString("currentConn", "").orEmpty()
+        if (item.isBlank() || connId.isBlank()) return false
+        return playSmart(context, item, connId, info()?.name.orEmpty())
+    }
+
+    /** Whether the film currently on the wallpaper comes from a local Emby library. */
+    fun currentIsLocal(): Boolean =
+        isLocalPlayable(prefs.getString("currentConn", "").orEmpty())
+
+    /**
+     * Whether the film now on the wallpaper can be played from a local Emby library, so the play
+     * button reads "Play" instead of "Trailer". A local film is always playable; a TMDB film is
+     * looked up by its numeric id and title across every local library. Blocking (network) — call
+     * off the main thread. The result is cached per film id until the source cache is cleared.
+     */
+    fun hasLocalCopy(): Boolean {
+        val conn = prefs.getString("currentConn", "").orEmpty()
+        if (isLocalPlayable(conn)) return true
+        val item = currentItem()
+        if (item.isBlank()) return false
+        localCopyCache[item]?.let { return it }
+        val tmdbId = item.split(":").getOrNull(2).orEmpty()
+        val found = findLocalFilm(tmdbId, info()?.name.orEmpty()) != null
+        localCopyCache[item] = found
+        return found
+    }
+
+    fun playSmart(context: Context, item: String, connId: String, title: String): Boolean {
+        val c = all().firstOrNull { it.id == connId }
+        // An Emby film already has a real item: the ordinary path is unchanged.
+        if (c != null && playable(c)) return play(context, item, connId)
+        if (c == null || c.kind != KIND_TMDB) return false
+
+        // 1. Local library: prefer an exact TMDB-id match, then an exact title match.
+        val tmdbId = item.split(":").getOrNull(2).orEmpty()
+        val local = findLocalFilm(tmdbId, title)
+        if (local != null) {
+            DiagLog.i("play smart: local hit ${local.name} (${local.id}) for $title")
+            return play(context, local.id, local.conn)
+        }
+
+        // 2. No local copy: a Douban trailer, played straight from its URL (not cached).
+        val mp4 = doubanTrailer(title)
+        if (mp4.isNullOrBlank()) {
+            DiagLog.i("play smart: no local film and no Douban trailer for $title")
+            return false
+        }
+        return playUrl(context, mp4)
+    }
+
+    /** Find a local Emby item by TMDB id first, then by an exact (case-insensitive) title. */
+    private fun findLocalFilm(tmdbId: String, title: String): SearchHit? {
+        val needle = title.trim()
+        if (tmdbId.isBlank() && needle.isBlank()) return null
+        for (c in all()) {
+            if (!playable(c) || !c.usable()) continue
+            val scope: List<String?> = if (c.libs.isEmpty()) listOf(null) else c.libs.toList()
+            for (parent in scope) {
+                val parentParam = if (parent == null) "" else "&ParentId=${enc(parent)}"
+                val address = "${api(c.base)}/Items?Recursive=true&IncludeItemTypes=Movie,Series" +
+                    parentParam + "&Fields=ProviderIds&Limit=2000"
+                val arr = runCatching { JSONObject(get(c, address)).optJSONArray("Items") }
+                    .getOrNull() ?: continue
+                var byTitle: SearchHit? = null
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    val id = o.optString("Id").takeIf { it.isNotBlank() } ?: continue
+                    val name = o.optString("Name")
+                    val tmdb = o.optJSONObject("ProviderIds")?.optString("Tmdb").orEmpty()
+                    val libId = o.optString("ParentId").ifBlank { parent.orEmpty() }
+                    if (tmdbId.isNotBlank() && tmdb == tmdbId) {
+                        return SearchHit(name, id, tmdb, libId, c.id)
+                    }
+                    if (byTitle == null && needle.isNotBlank() && name.equals(needle, ignoreCase = true)) {
+                        byTitle = SearchHit(name, id, tmdb, libId, c.id)
+                    }
+                }
+                if (byTitle != null) return byTitle
+            }
+        }
+        return null
+    }
+
+    /**
+     * A Douban trailer's direct mp4 for a title: search the title to get the Douban subject id,
+     * read that film's page for the first trailer id, then read the trailer page for its mp4
+     * source. doubanio.com is reachable on a domestic TV and the trailers carry Chinese subtitles.
+     * Any step failing returns null (the details go to the log, not to the viewer).
+     */
+    private fun doubanTrailer(title: String): String? {
+        // The PC movie site 302-redirects to sec.douban.com (anti-bot), which carries no trailer
+        // id. The mobile site serves the full subject page without a challenge, so use a mobile UA
+        // and m.douban.com throughout. Verified 2026-12-22: all three steps return 200 on the TV.
+        val ua = "Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 " +
+            "(KHTML, like Gecko) Version/16.0 Mobile/15E148 Safari/604.1"
+        fun fetch(url: String): String? {
+            val conn = runCatching { URL(url).openConnection() as HttpURLConnection }.getOrNull()
+                ?: return null
+            return try {
+                conn.connectTimeout = 8_000
+                conn.readTimeout = 8_000
+                conn.setRequestProperty("User-Agent", ua)
+                conn.setRequestProperty("Referer", "https://movie.douban.com/")
+                val code = conn.responseCode
+                if (code !in 200..299) return null
+                conn.inputStream.use { it.readBytes().decodeToString() }
+            } catch (e: Exception) {
+                null
+            } finally {
+                runCatching { conn.disconnect() }
+            }
+        }
+        // 1. title -> subject id (movies only).
+        val suggest = fetch("https://movie.douban.com/j/subject_suggest?q=${enc(title)}")
+            ?: return null
+        val sid = runCatching {
+            val arr = JSONArray(suggest)
+            (0 until arr.length()).mapNotNull { i ->
+                val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                o.takeIf { it.optString("type") == "movie" }?.optString("id")?.takeIf { it.isNotBlank() }
+            }.firstOrNull()
+        }.getOrNull() ?: return null
+        // 2. mobile subject page -> first trailer id (link looks like /movie/trailer/268986).
+        val subject = fetch("https://m.douban.com/movie/subject/$sid/") ?: return null
+        val tid = Regex("/movie/trailer/(\\d+)").find(subject)?.groupValues?.getOrNull(1)
+            ?: runCatching {
+                // Fallback: an absolute movie.douban.com/trailer/<id> link if the mobile markup changes.
+                Regex("movie\\.douban\\.com/trailer/(\\d+)").find(subject)?.groupValues?.getOrNull(1)
+            }.getOrNull() ?: return null
+        // 3. trailer page -> mp4 source.
+        val page = fetch("https://movie.douban.com/trailer/$tid/") ?: return null
+        val mp4 = Regex("https?://[^\"'\\s]+\\.mp4").find(page)?.value
+            ?.replace("\\u002F", "/")?.replace("\\/", "/")
+        if (mp4.isNullOrBlank()) {
+            DiagLog.i("douban trailer: no mp4 for $title (tid $tid)")
+        }
+        return mp4
+    }
+
+    /** Hand a plain video URL to the chosen stream player (VLC, Kodi, MX and the like). */
+    private fun playUrl(context: Context, url: String): Boolean {
+        fun open(typed: Boolean): Intent = if (typed) {
+            Intent(Intent.ACTION_VIEW).apply {
+                setDataAndType(Uri.parse(url), "video/*")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+        } else {
+            Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        }
+        fun starts(intent: Intent) =
+            runCatching { context.packageManager.resolveActivity(intent, 0) }.getOrNull() != null &&
+                runCatching { context.startActivity(intent) }.isSuccess
+        val pkg = streamPlayer()
+        val forced = if (pkg.isBlank()) emptyList()
+            else listOf(open(true).setPackage(pkg), open(false).setPackage(pkg))
+        if ((forced + listOf(open(true), open(false))).any { starts(it) }) return true
+        val chooser = Intent.createChooser(open(true), context.getString(R.string.emby_play))
+            .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        return runCatching { context.startActivity(chooser) }.isSuccess
+    }
+
+    /**
      * The current film as its own file over HTTP, with the login token in the query so a player
      * can fetch it without Emby's headers. `static=true` asks Emby not to transcode: the player
      * gets the original file and decodes it itself, which is the point of handing it to VLC, Kodi
@@ -870,7 +1233,11 @@ object Emby {
         // The logo flag follows the logo actually on disk: a hard-coded false here made the
         // head dot of a rebuilt row drop the current film's logo as soon as it was stepped to
         // (stage() trusted the flag and deleted the file — the owner, 2026-12-15).
-        return Pick(id, details.name, conn, imageKind(), hasLogo(), details)
+        return Pick(
+            id, details.name, conn, imageKind(), hasLogo(), details,
+            prefs.getString("currentItemImageUrl", "").orEmpty(),
+            prefs.getString("currentItemLogoUrl", "").orEmpty(),
+        )
     }
 
     /**
@@ -892,6 +1259,7 @@ object Emby {
         val item = currentItem().takeIf { it.isNotBlank() } ?: return null
         val connId = prefs.getString("currentConn", "").orEmpty().takeIf { it.isNotBlank() } ?: return null
         val c = all().firstOrNull { it.id == connId } ?: return null
+        if (!playable(c)) return null   // public sources have no local trailer to play
         val t = runCatching { token(c) }.getOrNull()?.takeIf { it.isNotBlank() } ?: return null
         val uid = prefs.getString("userId_$connId", "").orEmpty().takeIf { it.isNotBlank() } ?: return null
         val details = JSONObject(
@@ -981,13 +1349,120 @@ object Emby {
     fun test(c: Conn, libs: Set<String>): Test {
         if (!c.usable()) return Test(false, 0, "请填地址和登录信息")
         return try {
-            // Count before the blacklist, so the phone can show "total minus blocked" itself.
-            val films = films(c, libs, ignoreBans = true)
-            if (films.isEmpty()) Test(false, 0, "选中的媒体库里没有影片") else Test(true, films.size, null)
+            // TMDB is a public source: one trending page is enough to confirm the key works.
+            // The full 20-title detail pass (logos, cleaner backdrops) is only needed by the
+            // wallpaper itself; doing it here stalled the phone's Save button for many seconds.
+            val count = if (c.kind == KIND_TMDB) tmdbCount(c)
+                        else films(c, libs, ignoreBans = true).size
+            if (count == 0) Test(false, 0, "选中的媒体库里没有影片") else Test(true, count, null)
         } catch (e: Exception) {
             Log.w(TAG, "library test failed", e)
             Test(false, 0, messageOf(e))
         }
+    }
+
+    /** Cheap TMDB check for the phone's Save button: one trending page, no per-title detail pass. */
+    private fun tmdbCount(c: Conn): Int {
+        val key = c.user.trim()
+        if (key.isBlank()) return 0
+        val url = "$TMDB_API/trending/all/day?language=zh-CN&page=1${tmdbKeyParam(key)}"
+        val root = runCatching { JSONObject(publicGet(url, KIND_TMDB, key)) }.getOrNull()
+            ?: return 0
+        val results = root.optJSONArray("results") ?: return 0
+        var n = 0
+        for (i in 0 until results.length()) {
+            if (n >= 20) break
+            val o = results.optJSONObject(i) ?: continue
+            val media = o.optString("media_type", "")
+            if (media != "movie" && media != "tv") continue
+            val path = if (o.isNull("backdrop_path")) "" else o.optString("backdrop_path", "")
+            if (path.isBlank()) continue
+            n++
+        }
+        return n
+    }
+
+    /** Seeds the phone's "available" count so state() need not refetch right after a save. */
+    @Synchronized
+    fun rememberCount(id: String, count: Int) {
+        prefs.edit {
+            putInt("libtotal_$id", count)
+            putLong("totalAt_$id", System.currentTimeMillis())
+        }
+    }
+
+    /**
+     * The backdrop URL the owner picked for a film via a long press on a dot or the screensaver's
+     * right key, or blank when the automatic rule still applies. Remembered per film id so the
+     * rule and the thirty-second turn never undo a manual choice (the owner, 2026-12-22).
+     */
+    private fun backdropChoice(id: String): String = prefs.getString("backdrop_choice_$id", "").orEmpty()
+
+    /** Apply a remembered backdrop choice over the automatic URL, for both deal and stage. */
+    private fun imageUrlFor(id: String, fallback: String): String =
+        backdropChoice(id).takeIf { it.isNotBlank() } ?: fallback
+
+    /**
+     * Long press a dot or the screensaver's right key: walk to the next backdrop of the film on
+     * screen. The ranked candidate list is saved by [tmdbDetail] for TMDB and by [embyFilms] for
+     * the local Emby library (with [embyBackdropList] as an on-demand fallback). A choice is
+     * remembered per film so it survives the rule, the carousel and a restart. Returns true when
+     * a new picture was put on disk (the caller then rebuilds the backdrop).
+     */
+    fun cycleBackdrop(wallpaper: Boolean = true): Boolean = synchronized(ioLock) {
+        val id = currentItem().takeIf { it.isNotBlank() } ?: return@synchronized false
+        val connId = prefs.getString("currentConn", "").orEmpty()
+        val c = actives(wallpaper).firstOrNull { it.id == connId } ?: return@synchronized false
+        var list = prefs.getString("backdrop_list_$id", "").orEmpty()
+            .split('\n').map { it.trim() }.filter { it.isNotBlank() }
+        if (list.isEmpty() && c.kind == KIND_EMBY) list = embyBackdropList(c, id)
+        if (list.size < 2) return@synchronized false
+        val current = backdropChoice(id).ifBlank { prefs.getString("currentItemImageUrl", "").orEmpty() }
+        val found = list.indexOf(current)
+        // Emby's deal/stage keep imageUrl blank and build /Images/Backdrop/0 themselves, so with
+        // no remembered choice the picture on screen is candidate 0 rather than "not in the list".
+        val idx = if (found >= 0) found else if (c.kind == KIND_EMBY && current.isBlank()) 0 else -1
+        val next = list[(idx + 1) % list.size]
+        val part = File(pictureFile.path + ".part")
+        part.delete()
+        if (!download(c, next, part)) { part.delete(); return@synchronized false }
+        if (!part.renameTo(pictureFile)) { part.delete(); return@synchronized false }
+        prefs.edit {
+            putString("backdrop_choice_$id", next)
+            putString("currentItemImageUrl", next)
+        }
+        // Keep the small card in step with the new picture.
+        runCatching {
+            val bmp = BitmapFactory.decodeFile(pictureFile.path) ?: return@runCatching
+            val small = if (imageKind() == "fanart") Images.cover(bmp, 384, 216)
+                        else Images.fitWhole(bmp, 384, 216)
+            val p = File(previewFile.path + ".part")
+            p.outputStream().use { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }
+            p.renameTo(previewFile)
+            bmp.recycle()
+            if (small !== bmp) small.recycle()
+        }
+        DiagLog.i("emby: backdrop cycled $id -> ${list.indexOf(next) + 1}/${list.size}")
+        true
+    }
+
+    /**
+     * On-demand candidate list for an Emby film when the library has not been re-read yet.
+     * Emby's /Items/{id}/Images lists every Backdrop with its index; /Items/{id}/Images/Backdrop/{n}
+     * then serves that exact still. Blocking: called only under [ioLock], off the main thread.
+     */
+    private fun embyBackdropList(c: Conn, id: String): List<String> {
+        val arr = runCatching { JSONArray(get(c, "${api(c.base)}/Items/$id/Images")) }.getOrNull()
+            ?: return emptyList()
+        val base = api(c.base)
+        val urls = (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            if (!o.optString("ImageType", "").equals("Backdrop", ignoreCase = true)) return@mapNotNull null
+            val index = o.optInt("Index", i)
+            "$base/Items/$id/Images/Backdrop/$index?maxWidth=1920&quality=90"
+        }.distinct()
+        if (urls.isNotEmpty()) prefs.edit { putString("backdrop_list_$id", urls.joinToString("\n")) }
+        return urls
     }
 
     /**
@@ -996,7 +1471,6 @@ object Emby {
      * disk. Called off the main thread; one at a time. [avoid] keeps the film already dealt for the
      * next turn out of the pool, so the two turns of the carousel are never the same title.
      */
-    @Synchronized
     private fun deal(
         picture: File,
         logo: File,
@@ -1008,15 +1482,16 @@ object Emby {
         avoid: Set<String>,
         withLogo: Boolean,
         withInfo: Boolean,
-    ): Boolean {
-        val sources = actives()
-        if (sources.isEmpty()) return false
-        return try {
+        wallpaper: Boolean = true,
+    ): Boolean = synchronized(ioLock) {
+        val sources = actives(wallpaper)
+        if (sources.isEmpty()) return@synchronized false
+        try {
             // One pool for every ticked connection; a film remembers which server it came from.
             val films = sources.flatMap { films(it, it.libs) }
             if (films.isEmpty()) {
                 lastError = "媒体库里没有影片"
-                return false
+                return@synchronized false
             }
             // The chosen carousel type comes first; a film without that image falls through to
             // the next one, so a title is never dropped just for a missing thumb or backdrop.
@@ -1036,7 +1511,7 @@ object Emby {
             }
             if (choices.isEmpty()) {
                 lastError = "媒体库里没有可用的图片"
-                return false
+                return@synchronized false
             }
             // With the logo mode on, favour a film that has one so the spot is never blank.
             if (nameMode() == "logo") {
@@ -1045,72 +1520,92 @@ object Emby {
             }
             val pool = if (choices.size > 1) choices.filter { it.key() !in avoid }.ifEmpty { choices } else choices
             val film = pool.random()
-            val c = sources.firstOrNull { it.id == film.conn } ?: return false
+            val c = sources.firstOrNull { it.id == film.conn } ?: return@synchronized false
             val imageType = when (chosen) {
                 "primary" -> "Primary"
                 "thumb" -> "Thumb"
                 else -> "Backdrop"
             }
             val width = if (chosen == "primary") 1080 else 1920
-            val address = "${api(c.base)}/Items/${film.id}/Images/$imageType/0?maxWidth=$width&quality=90"
+            val address = imageUrlFor(film.id, film.imageUrl).ifBlank {
+                "${api(c.base)}/Items/${film.id}/Images/$imageType/0?maxWidth=$width&quality=90"
+            }
             val part = File(picture.path + ".part")
             part.delete()
             if (!download(c, address, part)) {
                 part.delete()
-                return false
+                return@synchronized false
             }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(part.path, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                 part.delete()
                 lastError = "剧照无法解码"
-                return false
+                return@synchronized false
             }
-            if (!part.renameTo(picture)) {
-                part.delete()
-                lastError = "剧照无法写入"
-                return false
+            // Download the logo and build the card *before* publishing the picture: a killed
+            // process or a failed logo must never leave a new backdrop with the old film's logo.
+            val logoAddress = film.logoUrl.ifBlank {
+                "${api(c.base)}/Items/${film.id}/Images/Logo/0?maxWidth=640&quality=90"
             }
-            // The logo, if any and if Home is showing it: one small PNG beside the picture.
-            // A failure here is not fatal — no logo means Home keeps its clock.
-            if (withLogo && nameMode() == "logo" && film.logo) {
-                val logoAddress = "${api(c.base)}/Items/${film.id}/Images/Logo/0?maxWidth=640&quality=90"
-                val lp = File(logo.path + ".part")
+            val wantLogo = withLogo && nameMode() == "logo" &&
+                (film.logo || film.logoUrl.isNotBlank())
+            val lp = File(logo.path + ".part")
+            var logoOk = false
+            if (wantLogo) {
                 lp.delete()
-                if (download(c, logoAddress, lp) && lp.length() > 0) {
-                    lp.renameTo(logo)
-                } else {
+                logoOk = download(c, logoAddress, lp) && lp.length() > 0
+                if (!logoOk) {
+                    part.delete()
                     lp.delete()
-                    logo.delete()
+                    return@synchronized false
                 }
-            } else {
-                logo.delete()
             }
-            // The film's details came with its library record above (one request, no failure
-            // window). Save them for Home; log a short line so a blank panel can be diagnosed.
-            if (withInfo && (showInfo() || nameMode() == "text")) {
-                infoFile.writeText(infoJson(film.info))
-                DiagLog.i("emby: info ${film.info.rating}/${film.info.year}/${film.info.country}/" +
-                    "${film.info.minutes}/${film.info.genres} overview=${film.info.overview.length}")
-            } else infoFile.delete()
-            // The play capsule and the trailer need to know which item this backdrop is; for a
-            // dealt-in-advance film that id waits in its own key until the turn is promoted.
-            prefs.edit {
-                putString(itemKey, film.id)
-                putString(connKey, film.conn)
-            }
-            filmFile.writeText(film.name.ifBlank { film.id })
-            if (picture == pictureFile) lastId = film.key()
+            val pv = File(preview.path + ".part")
+            pv.delete()
             runCatching {
-                val bmp = BitmapFactory.decodeFile(picture.path) ?: return@runCatching
+                val bmp = BitmapFactory.decodeFile(part.path) ?: return@runCatching
                 val small = if (wanted == "fanart") Images.cover(bmp, 384, 216)
                             else Images.fitWhole(bmp, 384, 216)
-                val p = File(preview.path + ".part")
-                p.outputStream().use { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-                p.renameTo(preview)
+                pv.outputStream().use { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }
                 bmp.recycle()
                 if (small !== bmp) small.recycle()
             }
+            // Publish the whole film in one short critical section on the state monitor.
+            val published = synchronized(this) {
+                if (!part.renameTo(picture)) {
+                    part.delete(); lp.delete(); pv.delete()
+                    lastError = "剧照无法写入"
+                    false
+                } else {
+                    if (logoOk) {
+                        if (!lp.renameTo(logo)) logo.delete()
+                    } else {
+                        logo.delete()
+                    }
+                    if (pv.exists()) pv.renameTo(preview) else preview.delete()
+                    // The film's details came with its library record above (one request, no
+                    // failure window). Save them for Home; log a short line to diagnose blanks.
+                    if (withInfo && (showInfo() || nameMode() == "text")) {
+                        infoFile.writeText(infoJson(film.info))
+                        DiagLog.i("emby: info ${film.info.rating}/${film.info.year}/${film.info.country}/" +
+                            "${film.info.minutes}/${film.info.genres} overview=${film.info.overview.length}")
+                    } else infoFile.delete()
+                    // The play capsule and trailer need to know which item this backdrop is; for a
+                    // dealt-in-advance film that id waits in its own key until the turn is promoted.
+                    prefs.edit {
+                        putString(itemKey, film.id)
+                        putString(connKey, film.conn)
+                        // Public sources carry full URLs; keep them so the dot can be re-staged.
+                        putString("${itemKey}ImageUrl", film.imageUrl)
+                        putString("${itemKey}LogoUrl", film.logoUrl)
+                    }
+                    filmFile.writeText(film.name.ifBlank { film.id })
+                    if (picture == pictureFile) lastId = film.key()
+                    true
+                }
+            }
+            if (!published) return@synchronized false
             DiagLog.i("emby: dealt ${film.name.ifBlank { film.id }}")
             lastError = null
             true
@@ -1143,12 +1638,11 @@ object Emby {
      * on screen, the logo, the info panel and [currentItem] all stay as they are. Called off the
      * main thread. The current film is kept out of the pool so the two turns differ.
      */
-    @Synchronized
-    fun prepareNext(): Boolean {
-        if (preparingNext || nextPictureFile.exists()) return hasNext()
+    fun prepareNext(): Boolean = synchronized(ioLock) {
+        if (preparingNext || nextPictureFile.exists()) return@synchronized hasNext()
         preparingNext = true
         try {
-            return deal(
+            deal(
                 nextPictureFile, nextLogoFile, nextInfoFile,
                 File(app.filesDir, "emby-next-preview.jpg"), File(app.filesDir, "emby-next-film.txt"),
                 "nextItem", "nextConn",
@@ -1173,10 +1667,9 @@ object Emby {
      * and item id become the current ones without another network request. A failure leaves the
      * current wallpaper alone and drops the half-dealt turn.
      */
-    @Synchronized
-    fun promoteNext(): Boolean {
-        if (!nextPictureFile.exists()) return false
-        return try {
+    fun promoteNext(): Boolean = synchronized(ioLock) {
+        if (!nextPictureFile.exists()) return@synchronized false
+        return@synchronized try {
             val item = prefs.getString("nextItem", "").orEmpty()
             val conn = prefs.getString("nextConn", "").orEmpty()
             File(pictureFile.path + ".part").delete()
@@ -1187,10 +1680,15 @@ object Emby {
             val pv = File(previewFile.path + ".part"); pv.delete(); previewFile.delete()
             File(app.filesDir, "emby-next-preview.jpg").renameTo(previewFile)
             applyInfoFile(nextInfoFile)
+            val nextImg = prefs.getString("nextItemImageUrl", "").orEmpty()
+            val nextLogo = prefs.getString("nextItemLogoUrl", "").orEmpty()
             prefs.edit {
                 putString("currentItem", item)
                 putString("currentConn", conn)
+                putString("currentItemImageUrl", nextImg)
+                putString("currentItemLogoUrl", nextLogo)
                 remove("nextItem"); remove("nextConn")
+                remove("nextItemImageUrl"); remove("nextItemLogoUrl")
             }
             // Remember what is now on screen so the next deal does not pick it again.
             if (item.isNotBlank()) lastId = "$conn\u0000$item"
@@ -1223,28 +1721,63 @@ object Emby {
         nextInfoFile.delete()
         File(app.filesDir, "emby-next-preview.jpg").delete()
         File(app.filesDir, "emby-next-film.txt").delete()
-        prefs.edit { remove("nextItem"); remove("nextConn") }
+        prefs.edit {
+            remove("nextItem"); remove("nextConn")
+            remove("nextItemImageUrl"); remove("nextItemLogoUrl")
+        }
     }
 
     /** One of the five films offered by the little dots at the bottom of Home. */
     data class Pick(
         val id: String, val name: String, val conn: String,
         val image: String, val logo: Boolean, val info: FilmInfo,
+        // Complete URLs for TMDB/Douban; blank for Emby, whose address is built from id.
+        val imageUrl: String = "", val logoUrl: String = "",
     ) {
         fun key(): String = "$conn\u0000$id"
     }
 
-    @Volatile private var pickPool: List<Pick> = emptyList()
-    @Volatile private var pickPoolAt = 0L
-    @Volatile private var pickList: List<Pick> = emptyList()
-    /** True when the last pool build could not reach the server, so the row is worth drawing again. */
-    @Volatile private var pickPoolOffline = false
+    /** Wallpaper and screensaver draw from their own film pools, since their sources can differ. */
+    private class PickPool {
+        @Volatile var films: List<Pick> = emptyList()
+        @Volatile var at = 0L
+        @Volatile var shown: List<Pick> = emptyList()
+        /** True when the last pool build could not reach the server, so the row is worth drawing again. */
+        @Volatile var offline = false
+        fun reset() { at = 0L; films = emptyList(); shown = emptyList() }
+    }
+    private val pickPools = arrayOf(PickPool(), PickPool())
+    private fun pool(wallpaper: Boolean): PickPool = pickPools[if (wallpaper) 0 else 1]
+
+    /**
+     * One film from the cached pool to take the place of a banned dot, avoiding the films already
+     * on the row. Returns null only when the library has nothing left to offer.
+     */
+    fun replacementPick(exclude: Set<String>, wallpaper: Boolean = true): Pick? = synchronized(ioLock) {
+        val p = pool(wallpaper)
+        if (!configured(wallpaper)) return@synchronized null
+        val rules = if (banEnabled()) bans() else emptyList()
+        fun candidates(): List<Pick> = p.films.distinctBy { it.key() }
+            .filterNot { it.key() in exclude }
+            .filterNot { pick -> rules.any { matches(it, pick.name, pick.id, "") } }
+        var choices = candidates()
+        if (choices.isEmpty()) {
+            // Refresh the minute-cached pool once: it may be stale or the library may have grown.
+            drawPicks(24, wallpaper)
+            choices = candidates()
+        }
+        if (nameMode() == "logo") {
+            val withLogos = choices.filter { it.logo }
+            if (withLogos.isNotEmpty()) choices = withLogos
+        }
+        choices.randomOrNull()
+    }
 
     /** The server could not be read on the last draw: a retry later may fill the row. */
-    fun picksOffline(): Boolean = pickPoolOffline
+    fun picksOffline(wallpaper: Boolean = true): Boolean = pool(wallpaper).offline
 
     /** The five films behind Home's bottom dots; empty until they have been drawn. */
-    fun picks(): List<Pick> = pickList
+    fun picks(wallpaper: Boolean = true): List<Pick> = pool(wallpaper).shown
 
     /**
      * Draws a fresh five for this visit to Home, off the main thread. The pool of titles is kept
@@ -1252,13 +1785,13 @@ object Emby {
      * five are drawn anew each visit. The film already on screen leads the row, so one dot always
      * matches the picture behind it.
      */
-    @Synchronized
-    fun drawPicks(count: Int = 5): List<Pick> {
-        if (!configured()) {
-            pickList = emptyList()
-            return emptyList()
+    fun drawPicks(count: Int = 5, wallpaper: Boolean = true): List<Pick> = synchronized(ioLock) {
+        val p = pool(wallpaper)
+        if (!configured(wallpaper)) {
+            p.shown = emptyList()
+            return@synchronized emptyList()
         }
-        if (pickPool.isEmpty() || SystemClock.elapsedRealtime() - pickPoolAt > 60_000L) {
+        if (p.films.isEmpty() || SystemClock.elapsedRealtime() - p.at > 60_000L) {
             val wanted = imageKind()
             val order = if (wanted == "thumb") listOf("thumb", "backdrop", "primary")
                         else listOf("backdrop", "primary", "thumb")
@@ -1266,8 +1799,8 @@ object Emby {
             // uncaught ConnectException here killed the whole launcher and started it again — the
             // wallpaper/black double flash after a reboot (owner, 2026-12-15). Keep the row we
             // already have (the restored current film) and try again on a later draw.
-            val pool = runCatching {
-                actives().flatMap { c ->
+            val fetched = runCatching {
+                actives(wallpaper).flatMap { c ->
                     films(c, c.libs).map { f ->
                         val image = order.first { k ->
                             when (k) {
@@ -1276,23 +1809,23 @@ object Emby {
                                 else -> f.backdrop
                             }
                         }
-                        Pick(f.id, f.name, f.conn, image, f.logo, f.info)
+                        Pick(f.id, f.name, f.conn, image, f.logo, f.info, f.imageUrl, f.logoUrl)
                     }
                 }
             }.onFailure { Log.w(TAG, "library list failed", it) }.getOrNull()
-            if (pool == null) {
-                pickPoolOffline = true
-                if (pickPool.isEmpty()) return pickList
+            if (fetched == null) {
+                p.offline = true
+                if (p.films.isEmpty()) return@synchronized p.shown
             } else {
-                pickPoolOffline = false
-                pickPool = pool
-                pickPoolAt = SystemClock.elapsedRealtime()
+                p.offline = false
+                p.films = fetched
+                p.at = SystemClock.elapsedRealtime()
             }
         }
-        val distinct = pickPool.distinctBy { it.key() }
+        val distinct = p.films.distinctBy { it.key() }
         if (distinct.isEmpty()) {
-            pickList = emptyList()
-            return emptyList()
+            p.shown = emptyList()
+            return@synchronized emptyList()
         }
         val current = currentItem()
         val head = distinct.filter { it.id == current }.take(1)
@@ -1301,8 +1834,8 @@ object Emby {
         // would leave Home's logo spot blank until the next turn (the owner, 2026-12-15).
         val withLogos = if (nameMode() == "logo") others.filter { it.logo } else emptyList()
         val rest = (withLogos.ifEmpty { others }).shuffled().take((count - head.size).coerceAtLeast(0))
-        pickList = (head + rest).take(count)
-        return pickList
+        p.shown = (head + rest).take(count)
+        return p.shown
     }
 
     /**
@@ -1310,79 +1843,96 @@ object Emby {
      * current film's, so the play capsule follows the dot that has the focus. Called off the main
      * thread, one deal at a time like [promoteNext].
      */
-    @Synchronized
-    fun stage(pick: Pick): Boolean {
-        val c = actives().firstOrNull { it.id == pick.conn } ?: return false
-        return try {
+    fun stage(pick: Pick, wallpaper: Boolean = true): Boolean = synchronized(ioLock) {
+        val c = actives(wallpaper).firstOrNull { it.id == pick.conn } ?: return@synchronized false
+        try {
             val type = when (pick.image) {
                 "primary" -> "Primary"
                 "thumb" -> "Thumb"
                 else -> "Backdrop"
             }
             val width = if (pick.image == "primary") 1080 else 1920
-            val address = "${api(c.base)}/Items/${pick.id}/Images/$type/0?maxWidth=$width&quality=90"
+            val address = imageUrlFor(pick.id, pick.imageUrl).ifBlank {
+                "${api(c.base)}/Items/${pick.id}/Images/$type/0?maxWidth=$width&quality=90"
+            }
             val part = File(pictureFile.path + ".part")
             part.delete()
             if (!download(c, address, part)) {
                 part.delete()
-                return false
+                return@synchronized false
             }
             val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
             BitmapFactory.decodeFile(part.path, bounds)
             if (bounds.outWidth <= 0 || bounds.outHeight <= 0) {
                 part.delete()
                 lastError = "剧照无法解码"
-                return false
-            }
-            if (!part.renameTo(pictureFile)) {
-                part.delete()
-                lastError = "剧照无法写入"
-                return false
+                return@synchronized false
             }
             // In logo mode the logo is fetched for every film, not only for picks whose library
             // flag says so: a pick rebuilt from the current film could carry a stale flag, and
             // trusting it deleted the logo on screen instead of downloading it again (the owner,
             // 2026-12-15). One extra attempt only where a logo is expected.
-            if (nameMode() == "logo") {
-                val lp = File(logoFile.path + ".part")
-                val logoAddress = "${api(c.base)}/Items/${pick.id}/Images/Logo/0?maxWidth=640&quality=90"
-                var ok = false
+            val logoAddress = pick.logoUrl.ifBlank {
+                "${api(c.base)}/Items/${pick.id}/Images/Logo/0?maxWidth=640&quality=90"
+            }
+            val wantLogo = nameMode() == "logo" && (pick.logo || pick.logoUrl.isNotBlank())
+            val lp = File(logoFile.path + ".part")
+            var logoOk = false
+            if (wantLogo) {
                 for (attempt in 0 until if (pick.logo) 2 else 1) {
                     lp.delete()
-                    if (download(c, logoAddress, lp) && lp.length() > 0) { ok = true; break }
+                    if (download(c, logoAddress, lp) && lp.length() > 0) { logoOk = true; break }
                 }
-                if (ok && lp.renameTo(logoFile)) {
-                    DiagLog.i("emby: logo ${pick.id} saved")
-                } else {
+                // Keep the previous film's picture + logo together rather than publishing a new
+                // backdrop with the old film's logo when the logo download timed out.
+                if (!logoOk) {
                     DiagLog.i("emby: logo failed ${pick.id} err=${lastError ?: "-"} flag=${pick.logo}")
-                    lp.delete()
-                    logoFile.delete()
+                    part.delete(); lp.delete()
+                    return@synchronized false
                 }
-            } else {
-                DiagLog.i("emby: no logo mode=${nameMode()} ${pick.id}")
-                logoFile.delete()
             }
-            File(app.filesDir, "emby-info.json").writeText(infoJson(pick.info))
-            // The panel reads the details kept in prefs, not the file: without this a film put on
-            // screen by a dot or the thirty-second turn changed the picture and the name but left
-            // the previous film's rating, year and overview behind (the owner, 2026-12-13).
-            applyInfoFile(File(app.filesDir, "emby-info.json"))
-            File(app.filesDir, "emby-film.txt").writeText(pick.name.ifBlank { pick.id })
-            prefs.edit {
-                putString("currentItem", pick.id)
-                putString("currentConn", pick.conn)
-            }
-            lastId = pick.key()
+            val pv = File(previewFile.path + ".part")
+            pv.delete()
             runCatching {
-                val bmp = BitmapFactory.decodeFile(pictureFile.path) ?: return@runCatching
+                val bmp = BitmapFactory.decodeFile(part.path) ?: return@runCatching
                 val small = if (imageKind() == "fanart") Images.cover(bmp, 384, 216)
                             else Images.fitWhole(bmp, 384, 216)
-                val p = File(previewFile.path + ".part")
-                p.outputStream().use { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }
-                p.renameTo(previewFile)
+                pv.outputStream().use { small.compress(Bitmap.CompressFormat.JPEG, 85, it) }
                 bmp.recycle()
                 if (small !== bmp) small.recycle()
             }
+            // Publish picture, logo, preview and details together in one short critical section.
+            val published = synchronized(this) {
+                if (!part.renameTo(pictureFile)) {
+                    part.delete(); lp.delete(); pv.delete()
+                    lastError = "剧照无法写入"
+                    false
+                } else {
+                    if (logoOk) {
+                        if (!lp.renameTo(logoFile)) logoFile.delete()
+                        DiagLog.i("emby: logo ${pick.id} saved")
+                    } else {
+                        logoFile.delete()
+                        DiagLog.i("emby: no logo mode=${nameMode()} ${pick.id}")
+                    }
+                    if (pv.exists()) pv.renameTo(previewFile) else previewFile.delete()
+                    File(app.filesDir, "emby-info.json").writeText(infoJson(pick.info))
+                    // The panel reads the details kept in prefs, not the file: without this a film
+                    // put on screen by a dot or the thirty-second turn changed the picture and the
+                    // name but left the previous film's rating, year and overview behind.
+                    applyInfoFile(File(app.filesDir, "emby-info.json"))
+                    File(app.filesDir, "emby-film.txt").writeText(pick.name.ifBlank { pick.id })
+                    prefs.edit {
+                        putString("currentItem", pick.id)
+                        putString("currentConn", pick.conn)
+                        putString("currentItemImageUrl", pick.imageUrl)
+                        putString("currentItemLogoUrl", pick.logoUrl)
+                    }
+                    lastId = pick.key()
+                    true
+                }
+            }
+            if (!published) return@synchronized false
             DiagLog.i("emby: picked ${pick.name.ifBlank { pick.id }}")
             lastError = null
             true
@@ -1415,7 +1965,11 @@ object Emby {
         val id: String, val name: String, val backdrop: Boolean, val primary: Boolean,
         val thumb: Boolean = false, val logo: Boolean = false,
         val tmdb: String = "", val conn: String = "",
-        val info: FilmInfo = FilmInfo()
+        val info: FilmInfo = FilmInfo(),
+        // For public sources the picture/logo are complete URLs; Emby builds its own from id.
+        val imageUrl: String = "", val logoUrl: String = "",
+        // TMDB original_language from trending, used to build the short image-language list.
+        val origLang: String = ""
     ) {
         fun key(): String = "$conn\u0000$id"
     }
@@ -1426,7 +1980,12 @@ object Emby {
      * 2026-12-11). A series is dealt as one title and uses its own backdrop. No ImageTypes filter
      * and a high Limit, so a title without a backdrop falls back to its poster without being lost.
      */
-    private fun films(c: Conn, libs: Set<String>, ignoreBans: Boolean = false): List<Film> {
+    private fun films(c: Conn, libs: Set<String>, ignoreBans: Boolean = false): List<Film> =
+        if (c.kind == KIND_TMDB) tmdbFilms(c, ignoreBans)
+        else embyFilms(c, libs, ignoreBans)
+
+    /** The owner's Emby library (the original path). */
+    private fun embyFilms(c: Conn, libs: Set<String>, ignoreBans: Boolean): List<Film> {
         val scope: List<String?> = if (libs.isEmpty()) listOf(null) else libs.toList()
         val rules = if (!ignoreBans && banEnabled()) bans() else emptyList()
         val seen = LinkedHashSet<Film>()
@@ -1441,6 +2000,18 @@ object Emby {
                 val o = arr.optJSONObject(i) ?: return@mapNotNull null
                 val id = o.optString("Id").takeIf { it.isNotBlank() } ?: return@mapNotNull null
                 val tags = o.optJSONArray("BackdropImageTags")
+                // One tag per still, in /Images/Backdrop/{index} order. Save the list so a long
+                // press on a dot or the screensaver's right key can walk the same film's backdrops
+                // without an extra server round trip (the owner, 2026-12-23).
+                if (tags != null && tags.length() > 1) {
+                    val base = api(c.base)
+                    val joined = (0 until tags.length()).joinToString("\n") { idx ->
+                        "$base/Items/$id/Images/Backdrop/$idx?maxWidth=1920&quality=90"
+                    }
+                    if (prefs.getString("backdrop_list_$id", "").orEmpty() != joined) {
+                        prefs.edit { putString("backdrop_list_$id", joined) }
+                    }
+                }
                 val backdrop = tags != null && tags.length() > 0
                 val imageTags = o.optJSONObject("ImageTags")
                 val primary = imageTags?.optString("Primary").orEmpty().isNotBlank()
@@ -1465,6 +2036,334 @@ object Emby {
         return seen.toList()
     }
 
+    // ---- Public source: TMDB trending, folded into the same Film/Pick model. ----
+
+    /** Public lists are cached in memory for a while: one deal must not fetch twenty details. */
+    @Volatile private var publicPool: List<Film> = emptyList()
+    @Volatile private var publicPoolAt = 0L
+    @Volatile private var publicPoolKey = ""
+
+    private fun cachedPublic(key: String, fetch: () -> List<Film>): List<Film> {
+        val now = SystemClock.elapsedRealtime()
+        if (publicPool.isNotEmpty() && publicPoolKey == key && now - publicPoolAt < PUBLIC_TTL) {
+            return publicPool
+        }
+        val films = fetch()
+        if (films.isNotEmpty()) {
+            publicPool = films
+            publicPoolKey = key
+            publicPoolAt = now
+            // A fresh list means the trending set may have changed: mirror the image cache to it.
+            if (key.startsWith(KIND_TMDB)) syncImageCache(films)
+        }
+        return films
+    }
+
+    /** Serializes cache syncs so a burst of deals never runs two at once. */
+    @Volatile private var imageCacheSyncing = false
+
+    /**
+     * Makes the image cache an exact mirror of the current trending list: download images that
+     * appeared and delete those that fell off the list, leaving unchanged ones on disk. Runs off
+     * the caller's thread so a refresh never delays a wallpaper turn.
+     *
+     * Three passes, so the dots become usable before the big HD files are ready:
+     *  1. the five films a dot row needs get w1280 backdrops + logos at high concurrency;
+     *  2. the remaining titles get original-resolution backdrops + logos slowly in the background;
+     *  3. once that is done, the five priority backdrops are upgraded to original as well.
+     * Runtime [download] prefers the HD slot, so a film turns sharp the moment its upgrade lands.
+     */
+    private fun syncImageCache(films: List<Film>) {
+        if (imageCacheSyncing) return
+        imageCacheSyncing = true
+        Thread {
+            try {
+                // Let the boot network settle before filling the cache; it runs off the state
+                // lock now, so even a slow start cannot stall Home's keys.
+                Thread.sleep(3_000)
+                // Anything still on the list keeps both its low-res and HD slot; dropped titles lose both.
+                val keep = films.flatMap { listOf(it.imageUrl, it.logoUrl) }
+                    .asSequence().filter { cacheableImage(it) }
+                    .flatMap { listOf(cachedImageFile(it), cachedHdFile(it)) }
+                    .toSet()
+                imgCacheDir.listFiles()?.forEach { f ->
+                    if (f.isFile && f !in keep) f.delete()
+                }
+                fun missing(pairs: List<Pair<String, File>>) =
+                    pairs.filter { (_, file) -> !file.exists() || file.length() == 0L }.toMap()
+
+                // Priority: the film on screen and the current dot row first, then trending order
+                // to fill five.
+                val preferred = LinkedHashSet<String>()
+                prefs.getString("currentItem", "").orEmpty().takeIf { it.isNotBlank() }?.let { preferred.add(it) }
+                pickPools.forEach { p -> p.shown.forEach { preferred.add(it.id) } }
+                val priorityFilms = ArrayList<Film>()
+                for (id in preferred) {
+                    val f = films.firstOrNull { it.id == id } ?: continue
+                    if (f !in priorityFilms) priorityFilms.add(f)
+                    if (priorityFilms.size >= 5) break
+                }
+                for (f in films) {
+                    if (priorityFilms.size >= 5) break
+                    if (f !in priorityFilms) priorityFilms.add(f)
+                }
+                val priorityIds = priorityFilms.map { it.id }.toSet()
+
+                // Pass 1 — five dots, low-res, four threads: usable in seconds without
+                // saturating a just-booted network.
+                val hotBack = missing(priorityFilms.map { it.imageUrl to cachedImageFile(it.imageUrl) })
+                val hotLogo = missing(priorityFilms.map { it.logoUrl to cachedImageFile(it.logoUrl) })
+                if (hotBack.isNotEmpty() || hotLogo.isNotEmpty()) {
+                    warmImageBatch(hotBack + hotLogo, 4)
+                    DiagLog.i("tmdb: priority low-res ready, films=${priorityFilms.size}, images=${hotBack.size + hotLogo.size}")
+                }
+
+                // Pass 2 — the rest at original resolution, two threads, quietly in the background.
+                val restFilms = films.filterNot { it.id in priorityIds }
+                val restBack = missing(restFilms.map { hdOf(it.imageUrl) to cachedHdFile(it.imageUrl) })
+                val restLogo = missing(restFilms.map { it.logoUrl to cachedImageFile(it.logoUrl) })
+                if (restBack.isNotEmpty() || restLogo.isNotEmpty()) {
+                    warmImageBatch(restBack, 2, HD_MAX_BYTES)
+                    warmImageBatch(restLogo, 2)
+                    DiagLog.i("tmdb: rest HD cached, films=${restFilms.size}, images=${restBack.size + restLogo.size}")
+                }
+
+                // Pass 3 — upgrade the five dot backdrops to original now that the rest is done.
+                val upgrade = missing(priorityFilms.map { hdOf(it.imageUrl) to cachedHdFile(it.imageUrl) })
+                if (upgrade.isNotEmpty()) {
+                    warmImageBatch(upgrade, 2, HD_MAX_BYTES)
+                    DiagLog.i("tmdb: priority upgraded to HD, films=${upgrade.size}")
+                }
+            } catch (e: Exception) {
+                Log.w(TAG, "image cache sync failed", e)
+            } finally {
+                imageCacheSyncing = false
+            }
+        }.apply { isDaemon = true; name = "tmdb-img-cache" }.start()
+    }
+
+    /** Backdrop's w1280 URL rewritten to the original-resolution CDN path. */
+    private fun hdOf(url: String): String = url.replace(TMDB_IMG, TMDB_HD)
+
+    /**
+     * Downloads URL -> cache-file pairs at the given concurrency. Each lands in a .warm temp file
+     * and is copied into place only when complete, so a half-written file is never a cache hit.
+     */
+    private fun warmImageBatch(batch: Map<String, File>, threads: Int, maxBytes: Long = MAX_BYTES) {
+        if (batch.isEmpty()) return
+        val pool = Executors.newFixedThreadPool(threads)
+        try {
+            val tasks = batch.map { (url, target) ->
+                Callable {
+                    val tmp = File(target.path + ".warm")
+                    try {
+                        if (fetchTo(url, tmp, maxBytes) && tmp.length() > 0) {
+                            tmp.copyTo(target, overwrite = true)
+                        }
+                    } catch (e: Exception) {
+                        Log.w(TAG, "cache warm failed", e)
+                    } finally {
+                        tmp.delete()
+                    }
+                }
+            }
+            pool.invokeAll(tasks, 60, TimeUnit.SECONDS)
+        } finally {
+            pool.shutdownNow()
+        }
+    }
+
+    /** Plain GET into [to], no cache lookup — lets the warmer aim at a specific cache slot. */
+    private fun fetchTo(address: String, to: File, maxBytes: Long): Boolean {
+        val conn = URL(address).openConnection() as HttpURLConnection
+        conn.connectTimeout = CONNECT_MS
+        conn.readTimeout = READ_MS
+        conn.instanceFollowRedirects = true
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) return false
+            if (conn.contentLength > maxBytes) return false
+            var total = 0L
+            conn.inputStream.use { input ->
+                to.outputStream().use { out ->
+                    val buffer = ByteArray(64 * 1024)
+                    while (true) {
+                        val n = input.read(buffer)
+                        if (n < 0) break
+                        total += n
+                        if (total > maxBytes) return false
+                        out.write(buffer, 0, n)
+                    }
+                }
+            }
+            return total > 0
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /**
+     * TMDB's daily trending list (movie + TV), with each title's detail fetched in parallel to
+     * get a logo and a clean backdrop. The API key is the connection's "user" field. Backdrops
+     * and logos come straight from TMDB's image CDN; no Emby token is involved.
+     */
+    private fun tmdbFilms(c: Conn, ignoreBans: Boolean): List<Film> {
+        val key = c.user.trim()
+        if (key.isBlank()) return emptyList()
+        return cachedPublic("tmdb\u0000$key") {
+            val rules = if (!ignoreBans && banEnabled()) bans() else emptyList()
+            val url = "$TMDB_API/trending/all/day?language=zh-CN&page=1${tmdbKeyParam(key)}"
+            val root = runCatching { JSONObject(publicGet(url, KIND_TMDB, key)) }.getOrNull()
+                ?: return@cachedPublic emptyList()
+            val results = root.optJSONArray("results") ?: return@cachedPublic emptyList()
+            val base = ArrayList<Film>()
+            for (i in 0 until results.length()) {
+                if (base.size >= 20) break
+                val o = results.optJSONObject(i) ?: continue
+                val media = o.optString("media_type", "")
+                if (media != "movie" && media != "tv") continue
+                val id = o.optInt("id", 0)
+                if (id == 0) continue
+                val path = if (o.isNull("backdrop_path")) "" else o.optString("backdrop_path", "")
+                if (path.isBlank()) continue
+                val title = (if (media == "movie") o.optString("title") else o.optString("name"))
+                    .ifBlank { if (media == "movie") o.optString("original_title") else o.optString("original_name") }
+                    .trim()
+                if (title.isBlank()) continue
+                val dateKey = if (media == "movie") "release_date" else "first_air_date"
+                val date = if (o.isNull(dateKey)) "" else o.optString(dateKey, "")
+                val year = date.take(4).takeIf { it.length == 4 && it.all { ch -> ch.isDigit() } } ?: ""
+                val rating = o.optDouble("vote_average", 0.0)
+                val overview = if (o.isNull("overview")) "" else o.optString("overview", "")
+                val origLang = if (o.isNull("original_language")) "" else o.optString("original_language", "")
+                base += Film(
+                    id = "tmdb:$media:$id", name = title, backdrop = true, primary = false,
+                    logo = false, tmdb = id.toString(), conn = c.id, origLang = origLang,
+                    info = FilmInfo(
+                        name = title,
+                        rating = if (rating > 0.0) String.format(Locale.US, "%.1f", rating) else "",
+                        year = year, overview = overview.trim(),
+                    ),
+                    imageUrl = "$TMDB_IMG$path",
+                )
+            }
+            // Detail pass: logo and a sharper backdrop, one request per title, in parallel.
+            // A single overall deadline (not 20s per title) keeps a slow TMDB from holding the
+            // synchronized deal()/drawPicks() lock for a minute and freezing the remote. Titles
+            // whose detail did not finish in time keep their trending data and still get a picture.
+            val pool = Executors.newFixedThreadPool(4)
+            try {
+                val tasks = base.map { film ->
+                    Callable {
+                        runCatching { tmdbDetail(film, key) }.getOrNull()?.let { d ->
+                            film.copy(
+                                logo = d.first.isNotBlank(),
+                                logoUrl = d.first,
+                                imageUrl = d.second.ifBlank { film.imageUrl },
+                                info = film.info.copy(genres = d.third),
+                            )
+                        } ?: film
+                    }
+                }
+                // Bound the whole pass: invokeAll cancels anything still running at the deadline.
+                val futures = pool.invokeAll(tasks, DETAIL_TOTAL_MS, TimeUnit.MILLISECONDS)
+                val enriched = futures.mapIndexed { i, f ->
+                    if (f.isCancelled) base[i]
+                    else runCatching { f.get(3, TimeUnit.SECONDS) }.getOrNull() ?: base[i]
+                }
+                enriched.filterNot { isBanned(it, rules) }
+            } finally {
+                pool.shutdownNow()
+            }
+        }
+    }
+
+    /** A title's logo URL, cleaner backdrop URL and genres; any part may be blank. */
+    private fun tmdbDetail(film: Film, key: String): Triple<String, String, String> {
+        val parts = film.id.split(":")
+        if (parts.size < 3) return Triple("", "", "")
+        val media = parts[1]
+        val id = parts[2]
+        // language=zh-CN gives Chinese genres BUT also filters images to zh only, so use
+        // include_image_language to ask for the other tiers we rank by. TMDB silently ignores a
+        // long list (>=6) and falls back to zh-only, so keep it short: null, en, zh, and this
+        // film's own original language (from trending). That covers every ranking tier.
+        val native = film.origLang.lowercase(Locale.getDefault()).takeIf { it.isNotBlank() && it != "en" && it != "zh" }
+        // Keep the list short (TMDB silently ignores >=6 languages and falls back to zh-only).
+        // Simplified Chinese ("zh") ranks first for logos and is always requested.
+        val langs = linkedSetOf("null", "en", "zh").apply {
+            if (native != null) add(native)
+        }.joinToString(",")
+        val url = "$TMDB_API/$media/$id?language=zh-CN&append_to_response=images" +
+            "&include_image_language=$langs${tmdbKeyParam(key)}"
+        val o = runCatching { JSONObject(publicGet(url, KIND_TMDB, key)) }.getOrNull()
+            ?: return Triple("", "", "")
+        // The film's own original language (TMDB original_language), not the device locale.
+        val defLang = o.optString("original_language", "").lowercase(Locale.getDefault())
+            .takeIf { it.isNotBlank() } ?: native.orEmpty()
+        val images = o.optJSONObject("images")
+
+        // Logo: zh-CN (Simplified) > other Chinese (Traditional) > English > other.
+        // TMDB splits language (iso_639_1=zh) and region (iso_3166_1=CN/TW/HK); a missing
+        // region on a zh image is treated as Simplified so those logos are not demoted.
+        var logoPath = ""
+        var logoRank = -1
+        val logos = images?.optJSONArray("logos")
+        if (logos != null) for (i in 0 until logos.length()) {
+            val l = logos.optJSONObject(i) ?: continue
+            val p = l.optString("file_path", "").takeIf { it.isNotBlank() } ?: continue
+            val lang = l.optString("iso_639_1", "").lowercase(Locale.getDefault())
+            val region = l.optString("iso_3166_1", "").uppercase(Locale.getDefault())
+            val rank = when {
+                lang == "zh" && (region == "CN" || region.isEmpty()) -> 4
+                lang == "zh" -> 3
+                lang == "en" -> 2
+                else -> 1
+            }
+            if (rank > logoRank) { logoRank = rank; logoPath = p }
+        }
+
+        // Backdrop: no language > film's original language > English > other; within one tier
+        // take the highest-voted image. TMDB writes a language-less image as "null" or "".
+        // Keep the whole ranked list so a long press on the heart can walk the alternatives;
+        // a choice the owner already made wins over the automatic pick.
+        val candidates = mutableListOf<Pair<String, Pair<Int, Double>>>() // path to (rank, vote)
+        val backdrops = images?.optJSONArray("backdrops")
+        if (backdrops != null) for (i in 0 until backdrops.length()) {
+            val b = backdrops.optJSONObject(i) ?: continue
+            val p = b.optString("file_path", "").takeIf { it.isNotBlank() } ?: continue
+            val lang = b.optString("iso_639_1", "").lowercase(Locale.getDefault())
+            val rank = when {
+                lang.isEmpty() || lang == "null" -> 4
+                defLang.isNotBlank() && lang == defLang -> 3
+                lang == "en" -> 2
+                else -> 1
+            }
+            val vote = runCatching { b.optDouble("vote_average", 0.0) }.getOrDefault(0.0)
+            candidates += p to (rank to vote)
+        }
+        val ordered = candidates
+            .sortedWith(compareByDescending<Pair<String, Pair<Int, Double>>> { it.second.first }
+                .thenByDescending { it.second.second })
+            .map { "$TMDB_IMG${it.first}" }
+        if (ordered.isNotEmpty()) {
+            prefs.edit { putString("backdrop_list_${film.id}", ordered.joinToString("\n")) }
+        }
+        val remembered = backdropChoice(film.id)
+        val backUrl = if (remembered.isNotBlank() && remembered in ordered) remembered
+                      else ordered.firstOrNull().orEmpty()
+        val genres = o.optJSONArray("genres")?.let { arr ->
+            (0 until arr.length()).mapNotNull { i ->
+                arr.optJSONObject(i)?.optString("name", "")?.takeIf { it.isNotBlank() }
+            }.take(3).joinToString(" / ")
+        }.orEmpty()
+        return Triple(
+            if (logoPath.isBlank()) "" else "$TMDB_LOGO$logoPath",
+            backUrl,
+            genres,
+        )
+    }
+
     /** `http://host:8096/emby`, whether the `/emby` part was typed or not. */
     private fun api(base: String): String = if (base.endsWith("/emby")) base else "$base/emby"
 
@@ -1475,10 +2374,9 @@ object Emby {
     }
 
     /** Exchanges one connection's name and password for a token, cached until the login changes. */
-    @Synchronized
-    private fun token(c: Conn, force: Boolean = false): String {
+    private fun token(c: Conn, force: Boolean = false): String = synchronized(tokenLock) {
         val cached = tokens[c.id]
-        if (!force && !cached.isNullOrBlank()) return cached
+        if (!force && !cached.isNullOrBlank()) return@synchronized cached
         val address = "${api(c.base)}/Users/AuthenticateByName"
         val body = JSONObject().put("Username", c.user).put("Pw", c.password).toString()
         val o = JSONObject(post(address, body))
@@ -1495,7 +2393,7 @@ object Emby {
             if (sid != null) putString("serverId_${c.id}", sid)
         }
         DiagLog.i("emby: signed in as ${c.user}")
-        return t
+        t
     }
 
     private fun post(address: String, body: String): String {
@@ -1543,14 +2441,32 @@ object Emby {
     }
 
     private fun download(c: Conn, address: String, to: File, retry: Boolean = true): Boolean {
+        // TMDB images are cached on disk by URL: a hit is an instant local copy, no network at
+        // all. This is what makes a dot / screensaver switch as quick as the local Emby library.
+        if (cacheableImage(address)) {
+            // Prefer the original-resolution slot once the background upgrade has filled it,
+            // otherwise fall back to the fast low-res placeholder.
+            val cached = cachedHdFile(address).takeIf { it.exists() && it.length() > 0 }
+                ?: cachedImageFile(address)
+            if (cached.exists() && cached.length() > 0) {
+                return try {
+                    cached.copyTo(to, overwrite = true)
+                    true
+                } catch (e: Exception) {
+                    Log.w(TAG, "cache read failed", e)
+                    false
+                }
+            }
+        }
         val conn = URL(address).openConnection() as HttpURLConnection
         conn.connectTimeout = CONNECT_MS
         conn.readTimeout = READ_MS
         conn.instanceFollowRedirects = true
-        conn.setRequestProperty("X-Emby-Token", token(c))
+        // Only Emby signs its downloads; TMDB's image CDN needs no header or token.
+        if (c.kind == KIND_EMBY) conn.setRequestProperty("X-Emby-Token", token(c))
         try {
             val code = conn.responseCode
-            if (code == 401 && retry) {
+            if (code == 401 && retry && c.kind == KIND_EMBY) {
                 token(c, force = true)
                 return download(c, address, to, retry = false)
             }
@@ -1582,11 +2498,45 @@ object Emby {
                 lastError = "剧照为空"
                 return false
             }
+            // Write a fresh TMDB image into the disk cache via a temp file, so a half-written
+            // download is never mistaken for a cache hit. The differential sync owns pruning.
+            if (cacheableImage(address)) {
+                runCatching {
+                    val target = cachedImageFile(address)
+                    val tmp = File(target.path + ".part")
+                    to.copyTo(tmp, overwrite = true)
+                    tmp.renameTo(target)
+                }
+            }
             return true
         } finally {
             conn.disconnect()
         }
     }
+
+    /** A JSON GET for a public source, with the headers its host expects; no Emby token. */
+    private fun publicGet(address: String, kind: String, key: String = ""): String {
+        val conn = URL(address).openConnection() as HttpURLConnection
+        conn.connectTimeout = CONNECT_MS
+        conn.readTimeout = READ_MS
+        conn.instanceFollowRedirects = true
+        conn.setRequestProperty("Accept", "application/json")
+        if (key.startsWith("eyJ")) {
+            // TMDB v4 read tokens use a Bearer header instead of the api_key query parameter.
+            conn.setRequestProperty("Authorization", "Bearer $key")
+        }
+        try {
+            val code = conn.responseCode
+            if (code !in 200..299) throw IOException("HTTP $code")
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** The api_key query shared by TMDB v3; a v4 Bearer token adds nothing. */
+    private fun tmdbKeyParam(key: String): String =
+        if (key.startsWith("eyJ")) "" else "&api_key=${enc(key)}"
 
     private fun enc(s: String): String = URLEncoder.encode(s, "UTF-8")
 

@@ -189,15 +189,52 @@ internal fun boxFit(src: Bitmap, w: Int, h: Int): Bitmap {
     return createBitmap(w, h).also { it.setPixels(out, 0, w, 0, 0, w, h) }
 }
 
-private val bakes = object : LinkedHashMap<List<Any>, Any>(16, 0.75f, true) {
-    // Sizes come and go with layout (a panel opens, the screen rotates); a few dozen is plenty.
-    // 64: panels' rows, keys, cards and their borders are baked too, each one small.
-    override fun removeEldestEntry(eldest: MutableMap.MutableEntry<List<Any>, Any>?) = size > 64
+private val bakes = LinkedHashMap<List<Any>, Any>(64, 0.75f, true)
+private const val MAX_BAKED_BYTES = 32L * 1024 * 1024
+private var bakedBytes = 0L
+private var bakeEpoch = 0L
+
+/** Drops baked masks and rims on low-memory signals; drawings already in flight keep their bitmaps. */
+fun trimBakedArtwork() = synchronized(bakes) {
+    bakes.clear()
+    bakeEpoch++
+    bakedBytes = 0L
 }
 
-/** A drawing made once per [key] (its kind and sizes) and kept while it is in use. */
+private fun bakedBytesOf(value: Any): Long = when (value) {
+    is Bitmap -> value.allocationByteCount.toLong()
+    is androidx.compose.ui.graphics.ImageBitmap -> value.width.toLong() * value.height * 4
+    else -> 1L
+}
+
+/**
+ * A drawing made once per [key] (its kind and sizes) and kept while it is in use.
+ * [make] runs outside the cache lock: a first focus-ring bake can do a CPU supersample
+ * (smoothRing + boxFit), and holding the lock there used to block the main thread from
+ * picking up even a small mask while a background face was baking.
+ */
 @Suppress("UNCHECKED_CAST")
-fun <T : Any> baked(key: List<Any>, make: () -> T): T = synchronized(bakes) { bakes.getOrPut(key, make) as T }
+fun <T : Any> baked(key: List<Any>, make: () -> T): T {
+    val hit = synchronized(bakes) { bakes[key] as T? }
+    if (hit != null) return hit
+    val epoch = synchronized(bakes) { bakeEpoch }
+    val made = make()
+    return synchronized(bakes) {
+        if (epoch != bakeEpoch) made
+        else {
+            val existing = bakes[key] as T?
+            if (existing != null) existing else made.also {
+                bakes[key] = it
+                bakedBytes += bakedBytesOf(it)
+                val itr = bakes.entries.iterator()
+                while ((bakedBytes > MAX_BAKED_BYTES || bakes.size > 64) && itr.hasNext()) {
+                    bakedBytes -= bakedBytesOf(itr.next().value)
+                    itr.remove()
+                }
+            }
+        }
+    }
+}
 
 /** Adds [rect] with continuous corners, clockwise from the top left, as a closed contour. */
 fun Path.addSmoothRect(rect: Rect, radius: Float, bottomRadius: Float = radius, smoothing: Float = AppleSmoothing) {

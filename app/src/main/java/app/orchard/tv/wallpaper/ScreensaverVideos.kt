@@ -20,8 +20,20 @@ object ScreensaverVideos {
     private const val MIN_KEEP_FREE_BYTES = 256L * 1024 * 1024
     private const val MAX_VIDEOS = 64
     private val idPattern = Regex("[a-f0-9]{32}")
+    private val importPattern = Regex("import-[a-f0-9]{32}(?:[.]part)?")
 
     private fun directory(context: Context) = File(context.filesDir, "screensaver-videos").apply { mkdirs() }
+
+    // Under the same lock as admission and publication. A process killed mid-upload leaves a .part
+    // file or a staging directory behind, neither counted by all().
+    private fun clearAbandonedImports(root: File, upload: File? = null) {
+        val cutoff = System.currentTimeMillis() - 3_600_000
+        root.listFiles()?.forEach {
+            if (importPattern.matches(it.name) && it != upload && it.lastModified() < cutoff) {
+                it.deleteRecursively()
+            }
+        }
+    }
 
     /** Call off the main thread, including when assembling the phone page's state. */
     @Synchronized
@@ -41,11 +53,15 @@ object ScreensaverVideos {
      * chose them, unlike the aerial cache, which takes a quarter and evicts itself. [pending] is an
      * upload already written to the same storage, so its bytes count as free.
      */
+    @Synchronized
     fun room(context: Context, pending: Long = 0): Long {
+        val dir = directory(context)
+        // The phone checks room before sending a film. Leftovers can keep it from
+        // ever reaching add(), which handles its own cleanup around the pending file.
+        if (pending == 0L) clearAbandonedImports(dir)
         val films = all(context)
         if (films.size >= MAX_VIDEOS) return 0
         val stored = films.sumOf { it.file.length() }
-        val dir = directory(context)
         val free = dir.usableSpace + pending
         return minOf((free + stored) / 2 - stored, free - keepFree(dir.totalSpace), MAX_FILE_BYTES).coerceAtLeast(0)
     }
@@ -89,8 +105,7 @@ object ScreensaverVideos {
     fun add(context: Context, upload: File, name: String): ScreensaverVideo? {
         val root = directory(context)
         // Only abandoned imports, never a film that has been published or one being copied now.
-        root.listFiles()?.filter { it.name.startsWith("import-") && it.lastModified() < System.currentTimeMillis() - 3_600_000 }
-            ?.forEach { it.deleteRecursively() }
+        clearAbandonedImports(root, upload)
         val size = upload.length()
         if (size <= 0 || size > room(context, pending = size)) return null
         val title = titleOf(name) ?: return null

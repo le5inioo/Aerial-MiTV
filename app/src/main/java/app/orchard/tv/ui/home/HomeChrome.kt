@@ -1,5 +1,6 @@
 package app.orchard.tv.ui.home
 
+import android.view.KeyEvent as NativeKeyEvent
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -46,6 +47,8 @@ import androidx.compose.runtime.snapshotFlow
 import androidx.compose.runtime.State
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.layout.Box
@@ -53,6 +56,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.composed
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.TransformOrigin
@@ -65,9 +69,11 @@ import androidx.compose.ui.layout.layout
 import androidx.compose.ui.layout.onGloballyPositioned
 import androidx.compose.ui.unit.TextUnit
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusProperties
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.BlendMode
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
@@ -90,6 +96,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.layout.onSizeChanged
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.res.stringResource
@@ -115,6 +122,9 @@ import app.orchard.tv.ui.components.Pressable
 import app.orchard.tv.ui.components.frozen
 import app.orchard.tv.ui.components.PanelGlassTint
 import app.orchard.tv.ui.components.glassEdge
+import app.orchard.tv.ui.components.baked
+import app.orchard.tv.ui.components.smoothRectPath
+import androidx.compose.ui.graphics.asAndroidPath
 import app.orchard.tv.ui.components.rememberFrostSwap
 import app.orchard.tv.ui.components.smoothMask
 import app.orchard.tv.ui.theme.Glyph
@@ -306,6 +316,8 @@ fun HomeBackground(
     push: Boolean = false,
     /** 1: the new picture pushes in from the right; -1: from the left (the film dots). */
     pushDirection: Int = 1,
+    /** Hidden under Personalize's sheet, where the tiles are hidden too (their glass plate stays with them). */
+    plateShow: () -> Boolean = { true },
 ) {
     val shade = remember { Images.homeShade.asImageBitmap() }
     Box(Modifier.fillMaxSize()) {
@@ -323,7 +335,10 @@ fun HomeBackground(
             val a = saverReveal()
             if (a > 0.01f) drawDrawingIn(saverImage, saverPush(), a)
         }
-        Box(Modifier.fillMaxSize().diagLayer("plate")) {
+        Box(Modifier.fillMaxSize().diagLayer("plate").drawWithContent {
+            // Kept composed so its baked glass is ready when the sheet closes; just not drawn.
+            if (plateShow()) drawContent()
+        }) {
             // Where the film's frames cannot be had (Wallpapers.filmGlassless), the plate is the one
             // over a still picture, of the picture's glass, over the film moving or stopped: the
             // picture is the frame decoded where the film was let go, and the film goes on from it
@@ -333,7 +348,7 @@ fun HomeBackground(
             val still = Wallpapers.filmGlassless && Wallpapers.moves() && (frosted ?: backdrop) != null
             val film = filmGlass.takeUnless { Wallpapers.filmGlassless }
             val glass = plateGlass ?: if (still) filmGlass ?: frosted ?: backdrop else frosted ?: backdrop
-            Plate(glass, film, film != null, Wallpapers.filmGlassless, plate, scroll, collapse, cover, filmStopped, toSaver, lift, still)
+            Plate(glass, film, film != null, Wallpapers.filmGlassless, plate, scroll, collapse, cover, filmStopped, toSaver, lift, still, AerialSettings.clearPlate && AerialSettings.homePlate)
         }
     }
 }
@@ -388,8 +403,12 @@ private fun Pictures(
         held = frosted to wallpaper
     }
     val reducedMotion = LocalReducedMotion.current
+    // An updated still of the live aerial is already the cover for the returning film. Keep one
+    // state per live session so a background refresh does not crossfade through the old image.
+    val liveStill = rememberUpdatedState(backdrop)
+    val livePicture = if (wallpaper == Wallpapers.LIVE) liveStill else null
     AnimatedContent(
-        targetState = backdrop,
+        targetState = (if (livePicture == null) backdrop else null) to livePicture,
         transitionSpec = {
             if (reducedMotion) {
                 (fadeIn(snap()) togetherWith ExitTransition.None).using(null)
@@ -417,7 +436,8 @@ private fun Pictures(
         },
         modifier = Modifier.fillMaxSize(),
         label = "ambient",
-    ) { bmp ->
+    ) { (picture, live) ->
+        val bmp = live?.value ?: picture
         // In "Follow App" mode there is no frosted copy: the app's light is small and soft
         // already, so it makes the glass itself, changing with it.
         val own = remember(bmp, frosted == null) { bmp?.takeIf { frosted == null }?.let(::plateTinted) }
@@ -623,7 +643,7 @@ private const val POSTER_DIM = 0.38f
  * moves or a new frame fades in, every [GLASS_EVERY_MS]: the film plays with Compose all but still.
  */
 @Composable
-private fun Plate(glass: ImageBitmap?, film: ImageBitmap?, filmPlate: Boolean, deepSmoke: Boolean, plate: Rect?, scroll: () -> Float, collapse: Float, cover: () -> Float, filmStopped: () -> Float, toSaver: () -> Float, lift: () -> Float, stillOverFilm: Boolean = false) {
+private fun Plate(glass: ImageBitmap?, film: ImageBitmap?, filmPlate: Boolean, deepSmoke: Boolean, plate: Rect?, scroll: () -> Float, collapse: Float, cover: () -> Float, filmStopped: () -> Float, toSaver: () -> Float, lift: () -> Float, stillOverFilm: Boolean = false, clear: Boolean = false) {
     // `shownGlass` is the source whose bake is now in `top`, not necessarily the newest source:
     // a new glass is only put on screen once its plate has been baked (see below).
     var shownGlass by remember { mutableStateOf<ImageBitmap?>(null) }
@@ -705,6 +725,17 @@ private fun Plate(glass: ImageBitmap?, film: ImageBitmap?, filmPlate: Boolean, d
         filmBottom = null
     }
     val frostPaint = remember { androidx.compose.ui.graphics.Paint() }
+    // Clear plate (通透): the same glass at a fraction of its strength, so the sharp wallpaper shows
+    // through, with a crisp white rim drawn full strength. Baked off the main thread like the plate.
+    val radiusPx = with(density) { PlateCorner.toPx() }
+    val rimStroke = with(density) { 1.4.dp.toPx() }
+    val rim by produceState<ImageBitmap?>(null, plate, radiusPx, rimStroke, clear) {
+        value = if (clear && plate != null) withContext(Dispatchers.Default) {
+            clearPlateRim(plate.width.roundToInt().coerceAtLeast(1), plate.height.roundToInt().coerceAtLeast(1), radiusPx, rimStroke)
+        } else null
+    }
+    val tone = if (clear) CLEAR_PLATE_TONE else 1f
+    val filmTone = if (clear) CLEAR_FILM_TONE else 1f
 
     Canvas(Modifier.fillMaxSize().onSizeChanged { screen = Size(it.width.toFloat(), it.height.toFloat()) }) {
         if (plate == null) return@Canvas
@@ -725,15 +756,16 @@ private fun Plate(glass: ImageBitmap?, film: ImageBitmap?, filmPlate: Boolean, d
             val under = filmBottom
             // The old frame whole under the new, both in one layer laid over the film at FILM_FROST.
             if (frame != null && t < 1f && under != null) {
-                frostPaint.alpha = FILM_FROST * base
+                frostPaint.alpha = FILM_FROST * base * filmTone
                 drawContext.canvas.saveLayer(r, frostPaint)
                 drawBaked(under, r, 1f)
                 drawBaked(frame, r, t)
                 drawContext.canvas.restore()
             } else if (frame != null) {
-                drawBaked(frame, r, FILM_FROST * base)
+                drawBaked(frame, r, FILM_FROST * base * filmTone)
             }
-            drawBaked(edge, r, base)
+            drawBaked(edge, r, base * filmTone)
+            if (clear) rim?.let { drawClearRim(it, r, base) }
         }
 
         // The plate rides with its row and dissolves into the frosted background: it fades
@@ -747,10 +779,42 @@ private fun Plate(glass: ImageBitmap?, film: ImageBitmap?, filmPlate: Boolean, d
         val r = plate.translate(0f, -scroll() - lift()).inflate(grow)
         val t = swap.value
         val below = under
-        if (t < 1f) below?.let { drawBaked(it, r, alpha) }
-        top?.let { drawBaked(it, r, if (below != null) alpha * t else alpha) }
+        if (t < 1f) below?.let { drawBaked(it, r, alpha * tone) }
+        top?.let { drawBaked(it, r, (if (below != null) alpha * t else alpha) * tone) }
+        if (clear) rim?.let { drawClearRim(it, r, alpha) }
     }
 }
+
+/** Clear plate: the baked frosted plate's 50% frost drawn at this much of its strength (~16% frost). */
+private const val CLEAR_PLATE_TONE = 0.32f
+/** Over a moving film the frosted key frame and smoke are thinned a little (0.78), as in 通透. */
+private const val CLEAR_FILM_TONE = 0.78f
+
+private const val RIM_GUTTER = 2
+
+/** The clear plate's crisp white rim: a thin stroke of about 19% white, baked once per plate size. */
+private fun clearPlateRim(w: Int, h: Int, radius: Float, stroke: Float): ImageBitmap =
+    baked(listOf("clear-rim", w, h, radius, stroke)) {
+        val out = android.graphics.Bitmap.createBitmap(w + 2 * RIM_GUTTER, h + 2 * RIM_GUTTER, android.graphics.Bitmap.Config.ARGB_8888)
+        val canvas = android.graphics.Canvas(out)
+        canvas.translate(RIM_GUTTER.toFloat(), RIM_GUTTER.toFloat())
+        val inset = stroke / 2f
+        val p = android.graphics.Paint(android.graphics.Paint.ANTI_ALIAS_FLAG).apply {
+            style = android.graphics.Paint.Style.STROKE
+            strokeWidth = stroke
+            color = android.graphics.Color.argb(48, 255, 255, 255)
+        }
+        canvas.drawPath(smoothRectPath(Rect(inset, inset, w - inset, h - inset), (radius - inset).coerceAtLeast(0f)).asAndroidPath(), p)
+        out.frozen().asImageBitmap()
+    }
+
+private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawClearRim(image: ImageBitmap, at: Rect, alpha: Float) = drawImage(
+    image,
+    dstOffset = IntOffset(at.left.roundToInt() - RIM_GUTTER, at.top.roundToInt() - RIM_GUTTER),
+    dstSize = IntSize(at.width.roundToInt() + 2 * RIM_GUTTER, at.height.roundToInt() + 2 * RIM_GUTTER),
+    alpha = alpha,
+    filterQuality = FilterQuality.Low,
+)
 
 /** A plate baked at its resting place, drawn stretched to [at]. */
 private fun androidx.compose.ui.graphics.drawscope.DrawScope.drawBaked(image: ImageBitmap, at: Rect, alpha: Float) = drawImage(
@@ -929,6 +993,8 @@ fun ShelfClock(
     saving: Boolean = false,
     /** The screensaver is carrying Home's wallpaper on: the date and weather go before the time moves. */
     away: Boolean = false,
+    /** Personalize's sheet is open: the weather line goes so it never peeks in the gap above the sheet. */
+    hideWeather: Boolean = false,
 ) {
     val drift = heldDrift(saving, now)
     val shadow = Shadow(Color.Black.copy(alpha = 0.28f), Offset(0f, 2f), blurRadius = 18f)
@@ -970,7 +1036,7 @@ fun ShelfClock(
                 .toSaverClock(toSaver, Type.Clock.fontSize, 0.dp, drift)
                 .capBox(Type.Clock.fontSize),
         )
-        Weather.now?.takeIf { AerialSettings.showWeather }?.let { w ->
+        Weather.now?.takeIf { AerialSettings.showWeather && !hideWeather }?.let { w ->
             val place = Weather.place?.takeIf { it.length <= 12 }
             val range = if (w.high != null && w.low != null) stringResource(R.string.weather_high_low, w.high, w.low) else null
             val detail = listOfNotNull(place, stringResource(conditionName(w.kind)), range).joinToString(" · ")
@@ -1177,18 +1243,49 @@ internal fun OverviewText(
 /** The capsule under the synopsis: tapping it hands the film to the Emby app. */
 @Composable
 private fun PlayButton(
+    filmKey: String,
     playRequester: FocusRequester? = null,
+    downRequester: FocusRequester? = null,
+    upRequester: FocusRequester? = null,
+    onFocused: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val context = LocalContext.current
+    val scope = rememberCoroutineScope()
+    // A local film says "Play"; a TMDB film only says "Play" when a copy exists in a local
+    // library, otherwise "Trailer". The lookup lists local libraries, so run it off the main
+    // thread and cache the answer per film in Emby. Start from the local-source answer to avoid
+    // a "Trailer" flash on a film that is genuinely local.
+    var hasLocal by remember(filmKey) { mutableStateOf(Emby.currentIsLocal()) }
+    LaunchedEffect(filmKey) {
+        hasLocal = withContext(Dispatchers.IO) { Emby.hasLocalCopy() }
+    }
     Pressable(
         onClick = {
-            if (!Emby.play(context)) {
-                Toast.makeText(context, R.string.emby_play_unavailable, Toast.LENGTH_SHORT).show()
+            if (Emby.currentIsLocal()) {
+                if (!Emby.playSmart(context)) {
+                    Toast.makeText(context, R.string.emby_play_unavailable, Toast.LENGTH_SHORT).show()
+                }
+            } else {
+                // TMDB film: search the local library then Douban off the main thread.
+                scope.launch(Dispatchers.IO) {
+                    val ok = Emby.playSmart(context)
+                    if (!ok) withContext(Dispatchers.Main) {
+                        Toast.makeText(context, R.string.emby_play_unavailable, Toast.LENGTH_SHORT).show()
+                    }
+                }
             }
         },
         focusRequester = playRequester,
-        modifier = modifier.padding(top = 8.dp),
+        modifier = modifier
+            .padding(top = 8.dp)
+            .then(
+                if (downRequester != null || upRequester != null) Modifier.focusProperties {
+                    if (downRequester != null) down = downRequester
+                    if (upRequester != null) up = upRequester
+                } else Modifier
+            )
+            .then(if (onFocused != null) Modifier.onFocusChanged { onFocused(it.isFocused) } else Modifier),
     ) { state ->
         // Inverted on focus: white pill with dark contents, clear pill with a white outline at rest.
         val fg = if (state.focused) Color.Black else Color.White
@@ -1201,7 +1298,10 @@ private fun PlayButton(
             horizontalArrangement = Arrangement.spacedBy(7.dp),
         ) {
             GlyphIcon(Glyph.Play, fg, 17.dp)
-            BasicText(stringResource(R.string.emby_play), style = Type.Callout.copy(color = fg))
+            BasicText(
+                stringResource(if (hasLocal) R.string.emby_play else R.string.emby_trailer),
+                style = Type.Callout.copy(color = fg),
+            )
         }
     }
 }
@@ -1218,7 +1318,10 @@ fun ShelfFilmInfo(
     info: Emby.FilmInfo,
     alignEnd: Boolean,
     playRequester: FocusRequester? = null,
-    downRequester: FocusRequester? = null,
+    banDownRequester: FocusRequester? = null,
+    dotRequester: FocusRequester? = null,
+    playUpRequester: FocusRequester? = null,
+    onPlayFocused: ((Boolean) -> Unit)? = null,
     modifier: Modifier = Modifier,
 ) {
     val tags = buildList {
@@ -1250,11 +1353,10 @@ fun ShelfFilmInfo(
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
-            PlayButton(playRequester)
-            // Both the play capsule and the ban button step down to the first row of tiles; the
-            // film dots are reached from the last row on the shelf (the owner's focus order,
-            // 2026-12-13).
-            BanButton(info.name, downRequester)
+            PlayButton(info.name, playRequester, dotRequester, playUpRequester, onPlayFocused)
+            // Both the play capsule and the ban button step down to the lit film dot (the owner's
+            // focus order, 2026-12-24).
+            BanButton(info.name, banDownRequester)
         }
     }
 }
@@ -1271,13 +1373,24 @@ private fun BanButton(name: String, downRequester: FocusRequester? = null, modif
     val below = downRequester
     Pressable(
         onClick = {
-            val ok = Emby.addBan(name, Emby.currentItem(), "")
-            if (ok) {
-                Wallpapers.embyChanged(clearPicture = true)
-                Toast.makeText(context, R.string.emby_banned, Toast.LENGTH_SHORT).show()
-            } else {
-                Toast.makeText(context, R.string.emby_ban_failed, Toast.LENGTH_SHORT).show()
+            Wallpapers.banEmby(name, Emby.currentItem()) { ok ->
+                Toast.makeText(
+                    context,
+                    if (ok) R.string.emby_banned else R.string.emby_ban_failed,
+                    Toast.LENGTH_SHORT,
+                ).show()
             }
+        },
+        // focusProperties.down alone could fall back to a nearest geometric target on TV; answer
+        // Down explicitly so the lit film dot always wins.
+        onKey = { e ->
+            val target = below
+            if (target != null && e.nativeKeyEvent.keyCode == NativeKeyEvent.KEYCODE_DPAD_DOWN) {
+                if (e.nativeKeyEvent.action == NativeKeyEvent.ACTION_DOWN) {
+                    runCatching { target.requestFocus() }
+                }
+                true
+            } else false
         },
         modifier = modifier
             .then(if (below != null) Modifier.focusProperties { down = below } else Modifier)
@@ -1320,7 +1433,12 @@ fun ShelfEmbySpot(
     maxWidth: Dp,
     maxHeight: Dp,
     playRequester: FocusRequester? = null,
-    downRequester: FocusRequester? = null,
+    banDownRequester: FocusRequester? = null,
+    dotRequester: FocusRequester? = null,
+    playUpRequester: FocusRequester? = null,
+    onPlayFocused: ((Boolean) -> Unit)? = null,
+    /** Personalize's sheet is open: the tags, synopsis and play/ban buttons go, leaving the logo or title. */
+    hideInfo: Boolean = false,
     modifier: Modifier = Modifier,
 ) {
     Column(
@@ -1349,9 +1467,10 @@ fun ShelfEmbySpot(
                 )
             }
         }
-        if (info != null) {
+        if (info != null && !hideInfo) {
             ShelfFilmInfo(
-                info, alignEnd, playRequester, downRequester,
+                info, alignEnd, playRequester, banDownRequester,
+                dotRequester, playUpRequester, onPlayFocused,
                 Modifier.padding(top = 6.dp),
             )
         }
@@ -1452,7 +1571,7 @@ private fun conditionName(kind: WeatherKind): Int = when (kind) {
  * No date: tried for issue #104, the owner found the line too busy (2026-11-08).
  */
 @Composable
-fun CornerClock(now: LocalDateTime, modifier: Modifier = Modifier, toSaver: () -> Float = { 0f }, saving: Boolean = false) {
+fun CornerClock(now: LocalDateTime, modifier: Modifier = Modifier, toSaver: () -> Float = { 0f }, saving: Boolean = false, hideWeather: Boolean = false) {
     val drift = heldDrift(saving, now)
     val dim = Color.White.copy(alpha = 0.92f)
     val shadow = Shadow(Color.Black.copy(alpha = 0.5f), blurRadius = 8f)
@@ -1466,7 +1585,7 @@ fun CornerClock(now: LocalDateTime, modifier: Modifier = Modifier, toSaver: () -
             timeText(now), style = Type.SmallClock.copy(fontSize = Type.Title.fontSize, color = dim, shadow = shadow),
             modifier = Modifier.toSaverClock(toSaver, Type.Title.fontSize, Type.Title.fontSize.value.dp * CAP_TOP, drift),
         )
-        Weather.now?.takeIf { AerialSettings.showWeather }?.let { w ->
+        Weather.now?.takeIf { AerialSettings.showWeather && !hideWeather }?.let { w ->
             GlyphIcon(glyphFor(w), dim, 18.dp, aside.padding(start = 16.dp, end = 6.dp))
             val place = Weather.place?.takeIf { it.length <= 12 }
             BasicText(listOfNotNull(place, stringResource(R.string.weather_temperature, w.celsius)).joinToString(" "), style = Type.Headline.copy(color = dim, shadow = shadow), modifier = aside)

@@ -319,11 +319,12 @@ fun LiveWallpaper(
         // Said, for a TV that reads no frame at all: Sony BRAVIA UR2 (MT5893, Android 9, issue
         // #941) came back to a picture a minute before the film, and its log had no line of why.
         // Where the media server may not read the file (fileFramesShut), the key frame is read
-        // and decoded in this process instead (FilmKeyFrame; TCL MT5879, issue #1238).
+        // and decoded in this process instead (FilmKeyFrame; TCL MT5879, issue #1238). Behind an
+        // app always: the retriever's decoder may be a hardware one the app needs (upstream #2120).
         val frame = withTimeoutOrNull(CATCH_UP_MS) {
             when {
-                !fileFramesShut(context) -> reader.frame(left.first, left.second, Wallpapers.screenW, Wallpapers.screenH, exact = false, nearest = true)
-                inApp -> reader.keyFrameInApp(left.first, left.second, Wallpapers.screenW, Wallpapers.screenH)
+                !clearsStale && !fileFramesShut(context) -> reader.frame(left.first, left.second, Wallpapers.screenW, Wallpapers.screenH, exact = false, nearest = true)
+                inApp || clearsStale -> reader.keyFrameInApp(left.first, left.second, Wallpapers.screenW, Wallpapers.screenH, soon = clearsStale)
                 else -> null
             }
         }
@@ -423,32 +424,47 @@ fun LiveWallpaper(
 
     /**
      * Stops [p] on its frame, and makes that frame the picture before the film is let go: copied
-     * where PixelCopy reads the film (TCL MT5879, under 150 ms), else the key frame nearest to it
-     * from the open file (Xiaomi MiTV-MFTR0, 1-1.5 s while an app opens). No frame in time: let go as before.
+     * where PixelCopy reads the film (TCL MT5879, under 150 ms), else the key frame nearest to it,
+     * read and decoded in the app by software (FilmKeyFrame). The player's hardware decoder is held
+     * LEAVE_HELD_MS at most: an app opening may want it, as with the owner's videos (upstream #1962).
+     * The media server's retriever, asked here until 2.35, takes a hardware decoder of its own where
+     * media.stagefright.thumbnail.prefer_hw_codecs is set (Xiaomi MiTV-MFTR0's log:
+     * OMX.MS.AVC.Decoder opened beside the film's OMX.MS.HEVC.Decoder).
      */
-    suspend fun leaveOnPicture(p: ExoPlayer) {
+    suspend fun leaveOnPicture(p: ExoPlayer) = kotlinx.coroutines.coroutineScope {
         p.pause()
-        val film = p.currentMediaItem?.mediaId ?: return
+        val film = p.currentMediaItem?.mediaId ?: return@coroutineScope
         val at = p.currentPosition
         val started = android.os.SystemClock.elapsedRealtime()
-        val frame = withTimeoutOrNull(LEAVE_FRAME_MS) {
+        val shot = async {
             (if (pixelCopy == false) null else surface?.let { capture(it) })
-                ?: reader.frame(film, at, Wallpapers.screenW, Wallpapers.screenH, exact = false, nearest = true)
+                ?: reader.keyFrameInApp(film, at, Wallpapers.screenW, Wallpapers.screenH, soon = true)
         }
-        if (frame == null) {
-            // The picture as it was, of an earlier moment, rather than black; it catches up behind
-            // the app (LaunchedEffect(keep)).
-            DiagLog.i("wallpaper film: no frame in time to leave on")
-            if (fileFramesShut(context)) pictureStale = true
-            cover.snapTo(0f)
-            return
+        val held = withTimeoutOrNull(LEAVE_HELD_MS) { shot.await() }
+        val frame = held ?: run {
+            // The decoder goes; its last frame stays on screen (1.5 s on MiTV-MFTR0), so the frame,
+            // mostly 50-250 ms from done here, comes in over it unseen. Later than that, the picture
+            // as it was, of an earlier moment, until it comes. Should none come, the film goes on
+            // from that picture (goOnFromPicture), unless it caught up behind the app meanwhile.
+            p.stop()
+            withTimeoutOrNull(LEAVE_STILL_MS) { shot.await() } ?: run {
+                DiagLog.i("wallpaper film: no frame in time to leave on")
+                cover.snapTo(0f)
+                pictureStale = true
+                withTimeoutOrNull(LEAVE_FRAME_MS) { shot.await() }.also { shot.cancel() }
+            }
         }
-        // Shown, then the decoder goes; kept and frosted after (1.4 s on MiTV-MFTR0).
+        // Let go meanwhile is fine: with the picture already down, LaunchedEffect(keep) releases
+        // the player as the app covers Home, mostly within the decoding, and the frame was dropped
+        // on every such return. Only a film opened again since (Home back) has moved on from it.
+        if (frame == null || (player !== p && player != null)) return@coroutineScope
         Wallpapers.showLiveFrame(frame)
         cover.snapTo(0f)
         p.stop()
-        DiagLog.i("wallpaper left on its frame in ${android.os.SystemClock.elapsedRealtime() - started} ms")
-        Wallpapers.useLiveFrame(frame, film, at)
+        Wallpapers.leaveLiveFilm(film, at)
+        pictureStale = false
+        DiagLog.i("wallpaper left on its frame in ${android.os.SystemClock.elapsedRealtime() - started} ms${if (held != null) "" else ", the film let go first"}")
+        withContext(kotlinx.coroutines.NonCancellable) { Wallpapers.useLiveFrame(frame, film, at) }
     }
 
     // A small frame taken every few seconds while the film moves: the plate's glass over the
@@ -460,6 +476,9 @@ fun LiveWallpaper(
         val id = live.film?.id ?: return@LaunchedEffect
         if (!play || !showing) return@LaunchedEffect
         if (pixelCopy == false && glassFrames) reader.open(id)
+        // The first one of each film in the app: it keeps the film's index, which the frame it is
+        // left on needs (leaveOnPicture); read only then, that took 1.1 s of 1.6 (MiTV-MFTR0).
+        var indexed = false
         // Under the screensaver no plate shows: a frame only so the glass is at hand where it stops.
         sampleGlass({ player }, every = { if (inSaver) SAVER_GLASS_EVERY_MS else if (fileFramesShut(context)) IN_APP_GLASS_EVERY_MS else GLASS_EVERY_MS },
             clip = { "${Wallpapers.selectedId}/$id" },
@@ -470,6 +489,7 @@ fun LiveWallpaper(
                     // Read and decoded in the app where the media server may not read the file
                     // (FilmKeyFrame; TCL MT5879, issue #1238): a key frame near where it is.
                     fileFramesShut(context) -> reader.keyFrameInApp(id, at, 320, 180, quiet = true)
+                    !indexed -> reader.keyFrameInApp(id, at, 320, 180, quiet = true).also { indexed = true }
                     else -> reader.frame(id, at, 320, 180, exact = false, quiet = true)
                 }
             frame?.also {
@@ -533,7 +553,7 @@ fun LiveWallpaper(
                 // Into an app, Home shows on until it is drawn (Xiaomi's settings slide in over it;
                 // Bilibili covered it 3.1 s after Home paused, MiTV-MFTR0). Let go at once, the film
                 // left black there until the picture came back, an older one. Stopped on its frame,
-                // that frame becomes the picture first, within LEAVE_FRAME_MS: the decoder is held,
+                // that frame becomes the picture first, within LEAVE_HELD_MS: the decoder is held,
                 // paused, that much longer. Not into a screensaver of its own, which needs it at once.
                 if (cover.value > 0f && !otherFormatNow && !AerialStart.running) leaveOnPicture(p)
                 release()
@@ -873,9 +893,16 @@ private const val SAVER_COVERS_MS = 1_400L
 
 /**
  * The longest the film holds its decoder past Home's pause, stopped on its frame, for that frame
- * to become the picture: the key frame took 0.96-1.44 s with Xiaomi's settings opening (MiTV-MFTR0).
+ * to become the picture. An app opening may start a decoder of its own: AirPlay's came 1 s after
+ * the pause (upstream #1962).
  */
-internal const val LEAVE_FRAME_MS = 2_500L
+internal const val LEAVE_HELD_MS = 700L
+
+/** How long that frame is waited for after, over the let go film's last frame, before the older picture shows. */
+private const val LEAVE_STILL_MS = 500L
+
+/** And how long behind the older picture. */
+private const val LEAVE_FRAME_MS = 2_500L
 
 /**
  * Under a screensaver in another format (saverPictures): how often a picture of its film is made,
@@ -1199,8 +1226,8 @@ private class FrameReader(private val context: android.content.Context) {
      * by the media server's retriever (AerialStream.keyFrame), for TVs where the file is shut to
      * the retriever (fileFramesShut). Not for the glass: once, behind an app or back on Home.
      */
-    suspend fun keyFrameInApp(id: String, atMs: Long, w: Int, h: Int, quiet: Boolean = false): Bitmap? =
-        keyFrameDecodedInApp(context, id, atMs, w, h, quiet)?.bitmap
+    suspend fun keyFrameInApp(id: String, atMs: Long, w: Int, h: Int, quiet: Boolean = false, soon: Boolean = false): Bitmap? =
+        keyFrameDecodedInApp(context, id, atMs, w, h, quiet, soon)?.bitmap
 
     /** Lets the file go; the next frame opens it again on the same worker (its thread exits after 30 s idle). */
     fun close() {
@@ -1275,11 +1302,11 @@ private class FrameReader(private val context: android.content.Context) {
  * The key frame of film [id] nearest [atMs] at [w]×[h], read and decoded in this process
  * (AerialStream.keyFrame, FilmKeyFrame), with its own moment; null on failure, said in the log.
  */
-internal suspend fun keyFrameDecodedInApp(context: android.content.Context, id: String, atMs: Long, w: Int, h: Int, quiet: Boolean = false): app.orchard.tv.wallpaper.FilmKeyFrame.Frame? {
+internal suspend fun keyFrameDecodedInApp(context: android.content.Context, id: String, atMs: Long, w: Int, h: Int, quiet: Boolean = false, soon: Boolean = false): app.orchard.tv.wallpaper.FilmKeyFrame.Frame? {
     val film = Aerials.all(context).firstOrNull { it.id == id } ?: return null
     val started = android.os.SystemClock.elapsedRealtime()
     val frame = try {
-        AerialStream.keyFrame(context, film, atMs, w, h, Build.VERSION.SDK_INT < Build.VERSION_CODES.N)
+        AerialStream.keyFrame(context, film, atMs, w, h, Build.VERSION.SDK_INT < Build.VERSION_CODES.N, soon)
     } catch (e: kotlinx.coroutines.CancellationException) {
         DiagLog.i("wallpaper key frame in the app cancelled after ${android.os.SystemClock.elapsedRealtime() - started} ms")
         throw e
