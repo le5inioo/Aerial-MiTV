@@ -25,7 +25,7 @@ android {
         // Above homekey-standin's 102, which this package name held before (a clean update, no
         // uninstall needed). Custom: keep 4-digit versionCode above the standin, name tracks upstream.
         versionCode = 1426
-        versionName = "2.31-web316"
+        versionName = "2.36-web316"
         // `./gradlew -Pdiag ...`: a build for one reporter's TV whose logcat shows no app lines;
         // see system/DiagLog.kt.
         val diag = project.hasProperty("diag")
